@@ -111,7 +111,7 @@ impl LocalEngine {
     pub async fn run_ttl_reaper(
         &self,
         __kdb_archive_ttl_secs: Option<u64>,
-        metric_events_retention_days: Option<u64>,
+        metric_rollups: crate::storage::metric_rollups::RollupPolicy,
         max_concurrency: usize,
     ) -> AppResult<ReaperStats> {
         let mut total = ReaperStats::default();
@@ -126,7 +126,7 @@ impl LocalEngine {
             for conn in chunk {
                 let conn = conn.clone();
                 jobs.spawn(async move {
-                    reap_conn(&conn, __kdb_archive_ttl_secs, metric_events_retention_days).await
+                    reap_conn(&conn, __kdb_archive_ttl_secs, metric_rollups).await
                 });
             }
             while let Some(result) = jobs.join_next().await {

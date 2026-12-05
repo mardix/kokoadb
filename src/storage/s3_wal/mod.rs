@@ -406,7 +406,7 @@ impl S3WalEngine {
     pub async fn run_ttl_reaper(
         &self,
         __kdb_archive_ttl_secs: Option<u64>,
-        metric_events_retention_days: Option<u64>,
+        metric_rollups: crate::storage::metric_rollups::RollupPolicy,
         max_concurrency: usize,
     ) -> AppResult<ReaperStats> {
         let mut total = ReaperStats::default();
@@ -428,7 +428,7 @@ impl S3WalEngine {
                 let conn = conn.clone();
                 jobs.spawn(async move {
                     let stats =
-                        reap_conn(&conn, __kdb_archive_ttl_secs, metric_events_retention_days)
+                        reap_conn(&conn, __kdb_archive_ttl_secs, metric_rollups)
                             .await?;
                     if stats.has_changes() {
                         engine.force_sync_snapshot(&conn, &db_path).await?;

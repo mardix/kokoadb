@@ -15,11 +15,13 @@ pub struct ReaperStats {
     pub transitioned_identity_statuses: u64,
     pub deleted_identity_tokens: u64,
     deleted_live_documents: u64,
+    metric_rollups_changed: bool,
 }
 
 impl ReaperStats {
     pub fn has_changes(&self) -> bool {
-        self.moved_to_archive > 0
+        self.metric_rollups_changed
+            || self.moved_to_archive > 0
             || self.deleted_from_archive > 0
             || self.deleted_metric_events > 0
             || self.transitioned_identity_statuses > 0
@@ -28,6 +30,7 @@ impl ReaperStats {
     }
 
     pub fn merge(&mut self, other: Self) {
+        self.metric_rollups_changed |= other.metric_rollups_changed;
         self.moved_to_archive = self.moved_to_archive.saturating_add(other.moved_to_archive);
         self.deleted_from_archive = self
             .deleted_from_archive
@@ -50,7 +53,7 @@ impl ReaperStats {
 pub async fn reap_conn(
     conn: &Connection,
     __kdb_archive_ttl_secs: Option<u64>,
-    metric_events_retention_days: Option<u64>,
+    metric_rollups: crate::storage::metric_rollups::RollupPolicy,
 ) -> AppResult<ReaperStats> {
     let now = unix_now_secs() as i64;
     let __kdb_archive_expires_at = __kdb_archive_ttl_secs.map(|s| now + s as i64);
@@ -128,19 +131,8 @@ pub async fn reap_conn(
         .await
         .map_err(|e| AppError::Internal(format!("reaper __kdb_archive delete failed: {e}")))?;
 
-    let deleted_metric_events = if let Some(days) = metric_events_retention_days.filter(|d| *d > 0)
-    {
-        let cutoff = format!("-{} days", days);
-        tx.execute(
-            "DELETE FROM __kdb_metric_events
-             WHERE ts < strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?)",
-            libsql::params![cutoff],
-        )
-        .await
-        .map_err(|e| AppError::Internal(format!("reaper metric_events delete failed: {e}")))?
-    } else {
-        0
-    };
+    let (deleted_metric_events, metric_rollups_changed) =
+        crate::storage::metric_rollups::maintain(&tx, metric_rollups).await?;
 
     let mut expired_status_rows = tx
         .query(
@@ -235,12 +227,18 @@ pub async fn reap_conn(
         transitioned_identity_statuses,
         deleted_identity_tokens,
         deleted_live_documents,
+        metric_rollups_changed,
     };
 
     if stats.has_changes() {
-        conn.execute("PRAGMA incremental_vacuum", ())
+        // SQLite yields a row per reclaimed page. Step through all of them to finish the vacuum.
+        let mut rows = conn.query("PRAGMA incremental_vacuum", ())
             .await
             .map_err(|e| AppError::Internal(format!("reaper incremental vacuum failed: {e}")))?;
+        while rows.next().await
+            .map_err(|e| AppError::Internal(format!("reaper incremental vacuum failed: {e}")))?
+            .is_some()
+        {}
     }
 
     Ok(stats)
@@ -255,7 +253,29 @@ fn unix_now_secs() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::ReaperStats;
+    use super::{ReaperStats, reap_conn};
+
+    #[tokio::test]
+    async fn reaper_finishes_incremental_vacuum_after_expiring_documents() {
+        let db = libsql::Builder::new_local(":memory:").build().await.unwrap();
+        let conn = db.connect().unwrap();
+        crate::storage::schema::init_schema_with_retry(&conn, false).await.unwrap();
+        conn.execute(
+            "INSERT INTO __kdb_documents (id, collection, data, _expires_at, _expiry_behavior)
+             VALUES ('expired', 'test', zeroblob(262144), 0, 'delete')",
+            (),
+        ).await.unwrap();
+
+        async fn page_count(conn: &libsql::Connection) -> i64 {
+            conn.query("PRAGMA page_count", ()).await.unwrap()
+                .next().await.unwrap().unwrap().get(0).unwrap()
+        }
+
+        let before = page_count(&conn).await;
+        let stats = reap_conn(&conn, None, Default::default()).await.unwrap();
+        assert_eq!(stats.deleted_live_documents, 1);
+        assert!(page_count(&conn).await < before - 1);
+    }
 
     #[test]
     fn empty_reaper_stats_have_no_changes() {

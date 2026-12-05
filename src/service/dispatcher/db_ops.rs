@@ -1937,7 +1937,7 @@ async fn reap_db(
     let stats = reap_conn(
         conn,
         state.__kdb_archive_ttl_secs,
-        state.metric_events_retention_days,
+        state.metric_rollups,
     )
     .await?;
     let transition_response = process_due_document_transitions(state, db_path, conn).await?;

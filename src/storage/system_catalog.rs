@@ -641,16 +641,14 @@ mod tests {
             Uuid::new_v4().simple()
         ));
         let catalog = SystemCatalog::new(&root);
-        catalog
-            .insert_event(&SystemDbEventRecord {
-                db: Some("tenant/app.main".to_string()),
-                event: "test.event".to_string(),
-                level: "info".to_string(),
-                message: None,
-                metadata: None,
-            })
-            .await
-            .unwrap();
+        crate::system_log::error(
+            Some(&catalog), "test.worker_failed", Some("tenant/app.main"), "test worker error",
+        ).await;
+        let events = catalog.list_events(Some("tenant/app.main"), 10, 0).await.unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["event"], "test.worker_failed");
+        assert_eq!(events[0]["level"], "error");
+        assert_eq!(events[0]["message"], "test worker error");
         assert!(tokio::fs::try_exists(catalog.path.as_ref()).await.unwrap());
 
         catalog.purge_local_db().await.unwrap();

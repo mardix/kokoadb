@@ -205,7 +205,7 @@ pub struct MetricEventsConfig {
     pub cache_enabled: bool,
     pub cache_ttl_secs: u64,
     pub insert_batch_size: usize,
-    pub retention_days: Option<u64>,
+    pub rollups: crate::storage::metric_rollups::RollupPolicy,
     pub query_default_limit: usize,
     pub query_max_limit: usize,
 }
@@ -430,7 +430,12 @@ impl KongodbConfig {
                 cache_enabled: metric_cache_ttl_secs > 0,
                 cache_ttl_secs: metric_cache_ttl_secs,
                 insert_batch_size: profile.metric_insert_batch_size,
-                retention_days: env_u64("KOKOADB_METRIC_EVENTS_RETENTION_DAYS"),
+                rollups: crate::storage::metric_rollups::RollupPolicy {
+                    enabled: env_bool("KOKOADB_METRIC_EVENTS_ROLLUPS_ENABLED").unwrap_or(true),
+                    raw_days: env_u64("KOKOADB_METRIC_EVENTS_RETENTION_DAYS").unwrap_or(90),
+                    daily_days: env_u64("KOKOADB_METRIC_EVENTS_DAILY_RETENTION_DAYS").unwrap_or(730),
+                    monthly_days: env_u64("KOKOADB_METRIC_EVENTS_MONTHLY_RETENTION_DAYS").unwrap_or(1825),
+                },
                 query_default_limit: profile.metric_query_default_limit,
                 query_max_limit: profile.metric_query_max_limit,
             },

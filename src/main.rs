@@ -8,6 +8,7 @@ mod query;
 mod service;
 mod state;
 mod storage;
+mod system_log;
 
 use std::net::SocketAddr;
 use std::sync::{
@@ -27,6 +28,7 @@ use crate::storage::system_catalog::SystemCatalog;
 
 #[tokio::main]
 async fn main() {
+    system_log::install_panic_hook();
     if let Some(raw) = env_value("KOKOADB_S3_TOPOLOGY") {
         let normalized = raw.trim().to_ascii_lowercase();
         if normalized != "single" && normalized != "multi" {
@@ -107,7 +109,7 @@ async fn main() {
         cfg.metric_events.cache_enabled,
         cfg.metric_events.cache_ttl_secs,
         cfg.metric_events.insert_batch_size,
-        cfg.metric_events.retention_days,
+        cfg.metric_events.rollups,
         cfg.metric_events.query_default_limit,
         cfg.metric_events.query_max_limit,
         cfg.mutation.strict_mutation_operators,
@@ -130,7 +132,7 @@ async fn main() {
     let reaper_interval_secs = cfg.reaper.interval_secs.max(1);
     let reaper_concurrency = cfg.reaper.max_concurrency.max(1);
     let __kdb_archive_ttl_secs = cfg.reaper.__kdb_archive_ttl_secs;
-    let metric_events_retention_days = cfg.metric_events.retention_days;
+    let metric_rollups = cfg.metric_events.rollups;
     let temp_cleanup_interval_secs = cfg.reaper.temp_cleanup_interval_secs.max(1);
     let temp_cleanup_older_than_secs = cfg.reaper.temp_cleanup_older_than_secs.max(1);
     let db_idle_close_secs = cfg.runtime.db_idle_close_secs;
@@ -213,7 +215,7 @@ async fn main() {
             eprintln!("startup temp-cleanup removed_files={removed}");
         }
         Ok(_) => {}
-        Err(err) => eprintln!("startup temp-cleanup error: {err}"),
+        Err(err) => system_log::error(app_state.system_catalog.as_ref(), "startup.temp_cleanup_failed", None, err).await,
     }
 
     tokio::spawn(async move {
@@ -228,7 +230,7 @@ async fn main() {
             match reaper_manager
                 .run_ttl_reaper(
                     __kdb_archive_ttl_secs,
-                    metric_events_retention_days,
+                    metric_rollups,
                     reaper_concurrency,
                 )
                 .await
@@ -236,7 +238,7 @@ async fn main() {
                 Ok(_) => error_streak = 0,
                 Err(err) => {
                     error_streak = (error_streak + 1).min(6);
-                    eprintln!("reaper error: {err}");
+                    system_log::error(reaper_state.system_catalog.as_ref(), "reaper.failed", None, err).await;
                 }
             }
             match crate::service::dispatcher::process_document_transitions_tick(&reaper_state).await
@@ -245,7 +247,7 @@ async fn main() {
                     eprintln!("document-lifecycle processed={processed}")
                 }
                 Ok(_) => {}
-                Err(err) => eprintln!("document-lifecycle error: {err}"),
+                Err(err) => system_log::error(reaper_state.system_catalog.as_ref(), "document_lifecycle.failed", None, err).await,
             }
             if unix_now_secs().saturating_sub(last_temp_cleanup_at) >= temp_cleanup_interval_secs {
                 match reaper_manager
@@ -256,7 +258,7 @@ async fn main() {
                         eprintln!("temp-cleanup removed_files={removed}");
                     }
                     Ok(_) => {}
-                    Err(err) => eprintln!("temp-cleanup error: {err}"),
+                    Err(err) => system_log::error(reaper_state.system_catalog.as_ref(), "temp_cleanup.failed", None, err).await,
                 }
                 last_temp_cleanup_at = unix_now_secs();
             }
@@ -265,13 +267,13 @@ async fn main() {
                 match reaper_manager.close_idle_dbs(db_idle_close_secs).await {
                     Ok(closed) if closed > 0 => eprintln!("idle-db-close closed={closed}"),
                     Ok(_) => {}
-                    Err(err) => eprintln!("idle-db-close error: {err}"),
+                    Err(err) => system_log::error(reaper_state.system_catalog.as_ref(), "idle_db_close.failed", None, err).await,
                 }
             }
             match crate::service::dispatcher::snapshot_system_catalog_tick(&reaper_state).await {
                 Ok(count) if count > 0 => eprintln!("system-catalog snapshots={count}"),
                 Ok(_) => {}
-                Err(err) => eprintln!("system-catalog snapshot error: {err}"),
+                Err(err) => system_log::error(reaper_state.system_catalog.as_ref(), "system_catalog.snapshot_failed", None, err).await,
             }
             running.store(false, Ordering::SeqCst);
         }
@@ -279,6 +281,7 @@ async fn main() {
 
     {
         let auto_index_manager = app_state.db_manager.clone();
+        let auto_index_log = app_state.system_catalog.clone();
         tokio::spawn(async move {
             let running = Arc::new(AtomicBool::new(false));
             let mut error_streak = 0u32;
@@ -313,7 +316,7 @@ async fn main() {
                     }
                     Err(err) => {
                         error_streak = (error_streak + 1).min(6);
-                        eprintln!("auto-index error: {err}")
+                        system_log::error(auto_index_log.as_ref(), "auto_index.failed", None, err).await
                     }
                 }
                 running.store(false, Ordering::SeqCst);
@@ -323,6 +326,7 @@ async fn main() {
 
     if backup_cfg.enabled {
         let backup_manager = app_state.db_manager.clone();
+        let backup_log = app_state.system_catalog.clone();
         tokio::spawn(async move {
             let running = Arc::new(AtomicBool::new(false));
             let mut error_streak = 0u32;
@@ -366,12 +370,12 @@ async fn main() {
                             eprintln!("auto-backup skipped unchanged={}", report.skipped_unchanged);
                         }
                         if !report.error_samples.is_empty() {
-                            eprintln!("auto-backup errors: {}", report.error_samples.join(" | "));
+                            system_log::error(backup_log.as_ref(), "auto_backup.failed", None, report.error_samples.join(" | ")).await;
                         }
                     }
                     Err(err) => {
                         error_streak = (error_streak + 1).min(6);
-                        eprintln!("auto-backup error: {err}")
+                        system_log::error(backup_log.as_ref(), "auto_backup.failed", None, err).await
                     }
                 }
                 running.store(false, Ordering::SeqCst);
@@ -381,6 +385,7 @@ async fn main() {
 
     if matches!(mode, StorageMode::S3) && remote_sync_enabled {
         let remote_sync_manager = app_state.db_manager.clone();
+        let remote_sync_log = app_state.system_catalog.clone();
         tokio::spawn(async move {
             let running = Arc::new(AtomicBool::new(false));
             let mut error_streak = 0u32;
@@ -406,12 +411,12 @@ async fn main() {
                             );
                         }
                         if !report.error_samples.is_empty() {
-                            eprintln!("remote-sync errors: {}", report.error_samples.join(" | "));
+                            system_log::error(remote_sync_log.as_ref(), "remote_sync.failed", None, report.error_samples.join(" | ")).await;
                         }
                     }
                     Err(err) => {
                         error_streak = (error_streak + 1).min(6);
-                        eprintln!("remote-sync error: {err}");
+                        system_log::error(remote_sync_log.as_ref(), "remote_sync.failed", None, err).await;
                     }
                 }
                 running.store(false, Ordering::SeqCst);
@@ -421,6 +426,7 @@ async fn main() {
 
     if matches!(mode, StorageMode::S3) && replication_async {
         let replication_manager = app_state.db_manager.clone();
+        let replication_log = app_state.system_catalog.clone();
         tokio::spawn(async move {
             let running = Arc::new(AtomicBool::new(false));
             let mut error_streak = 0u32;
@@ -442,15 +448,12 @@ async fn main() {
                             );
                         }
                         if !report.error_samples.is_empty() {
-                            eprintln!(
-                                "replication-flush errors: {}",
-                                report.error_samples.join(" | ")
-                            );
+                            system_log::error(replication_log.as_ref(), "replication_flush.failed", None, report.error_samples.join(" | ")).await;
                         }
                     }
                     Err(err) => {
                         error_streak = (error_streak + 1).min(6);
-                        eprintln!("replication-flush error: {err}");
+                        system_log::error(replication_log.as_ref(), "replication_flush.failed", None, err).await;
                     }
                 }
                 running.store(false, Ordering::SeqCst);
@@ -476,7 +479,7 @@ async fn main() {
                     Ok(_) => error_streak = 0,
                     Err(err) => {
                         error_streak = (error_streak + 1).min(6);
-                        eprintln!("import-worker error: {err}");
+                        system_log::error(import_state.system_catalog.as_ref(), "import_worker.failed", None, err).await;
                     }
                 }
                 running.store(false, Ordering::SeqCst);
@@ -502,7 +505,7 @@ async fn main() {
                     Ok(_) => error_streak = 0,
                     Err(err) => {
                         error_streak = (error_streak + 1).min(6);
-                        eprintln!("export-worker error: {err}");
+                        system_log::error(export_state.system_catalog.as_ref(), "export_worker.failed", None, err).await;
                     }
                 }
                 running.store(false, Ordering::SeqCst);
@@ -525,7 +528,7 @@ async fn main() {
                     Ok(_) => error_streak = 0,
                     Err(err) => {
                         error_streak = (error_streak + 1).min(6);
-                        eprintln!("backup-jobs worker error: {err}");
+                        system_log::error(backup_jobs_state.system_catalog.as_ref(), "backup_jobs.failed", None, err).await;
                     }
                 }
                 running.store(false, Ordering::SeqCst);
@@ -547,7 +550,7 @@ async fn main() {
                     Ok(_) => error_streak = 0,
                     Err(err) => {
                         error_streak = (error_streak + 1).min(6);
-                        eprintln!("fts-jobs worker error: {err}");
+                        system_log::error(fts_jobs_state.system_catalog.as_ref(), "fts_jobs.failed", None, err).await;
                     }
                 }
                 running.store(false, Ordering::SeqCst);
@@ -569,7 +572,7 @@ async fn main() {
                     Ok(_) => error_streak = 0,
                     Err(err) => {
                         error_streak = (error_streak + 1).min(6);
-                        eprintln!("admin-jobs worker error: {err}");
+                        system_log::error(admin_jobs_state.system_catalog.as_ref(), "admin_jobs.failed", None, err).await;
                     }
                 }
                 running.store(false, Ordering::SeqCst);
@@ -580,21 +583,29 @@ async fn main() {
     if matches!(mode, StorageMode::S3) {
         for db_path in preload_dbs {
             if let Err(err) = app_state.db_manager.load_db(&db_path).await {
-                eprintln!("load_db error for {db_path}: {err}");
+                system_log::error(app_state.system_catalog.as_ref(), "preload.failed", Some(&db_path), err).await;
             }
         }
     }
 
-    let app = build_router(app_state, cfg.server.max_request_bytes);
     let addr = SocketAddr::from((cfg.server.host, cfg.server.port));
 
-    println!("Kokoadb listening on {}", addr);
+    let listener = match tokio::net::TcpListener::bind(addr).await {
+        Ok(listener) => listener,
+        Err(err) => {
+            system_log::error(app_state.system_catalog.as_ref(), "service.bind_failed", None, err).await;
+            std::process::exit(1);
+        }
+    };
 
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .expect("failed to bind listener");
-
-    axum::serve(listener, app).await.expect("server crashed");
+    system_log::record(app_state.system_catalog.as_ref(), "service.started", "info", None,
+        format!("Kokoadb {} listening on {addr}", env!("CARGO_PKG_VERSION"))).await;
+    let server_catalog = app_state.system_catalog.clone();
+    let app = build_router(app_state, cfg.server.max_request_bytes);
+    if let Err(err) = axum::serve(listener, app).await {
+        system_log::error(server_catalog.as_ref(), "service.serve_failed", None, err).await;
+        std::process::exit(1);
+    }
 }
 
 #[cfg(test)]
@@ -667,7 +678,7 @@ mod write_coordinator_repro_tests {
             false,
             60,
             500,
-            None,
+            Default::default(),
             50,
             1000,
             false,

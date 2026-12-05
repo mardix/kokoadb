@@ -131,7 +131,7 @@ async fn metrics_query(
                 spec.alias
             )));
         }
-        let result = run_metrics_query_spec(conn, &spec).await?;
+        let result = run_metrics_query_spec(conn, &spec, state.metric_rollups.enabled).await?;
         results.insert(spec.alias.clone(), result);
     }
 
@@ -471,13 +471,13 @@ fn parse_metric_events_datetime(raw: &str, end_of_day: bool, field: &str) -> App
         let date = chrono::NaiveDate::parse_from_str(trimmed, "%Y-%m-%d")
             .map_err(|_| AppError::BadRequest(format!("{field} must be RFC3339 or YYYY-MM-DD")))?;
         let time = if end_of_day {
-            chrono::NaiveTime::from_hms_opt(23, 59, 59)
+            chrono::NaiveTime::from_hms_milli_opt(23, 59, 59, 999)
         } else {
             chrono::NaiveTime::from_hms_opt(0, 0, 0)
         }
         .ok_or_else(|| AppError::Internal("date time build failed".to_string()))?;
         let dt = chrono::DateTime::<Utc>::from_naive_utc_and_offset(date.and_time(time), Utc);
-        return Ok(dt.to_rfc3339_opts(SecondsFormat::Secs, true));
+        return Ok(dt.to_rfc3339_opts(SecondsFormat::Millis, true));
     }
     let dt = chrono::DateTime::parse_from_rfc3339(trimmed)
         .map_err(|_| AppError::BadRequest(format!("{field} must be valid RFC3339 datetime")))?;
@@ -628,7 +628,7 @@ fn date_span_bounds(
 ) -> AppResult<(chrono::DateTime<Utc>, chrono::DateTime<Utc>)> {
     let start_time = chrono::NaiveTime::from_hms_opt(0, 0, 0)
         .ok_or_else(|| AppError::Internal("start time build failed".to_string()))?;
-    let end_time = chrono::NaiveTime::from_hms_opt(23, 59, 59)
+    let end_time = chrono::NaiveTime::from_hms_milli_opt(23, 59, 59, 999)
         .ok_or_else(|| AppError::Internal("end time build failed".to_string()))?;
     Ok((
         chrono::DateTime::<Utc>::from_naive_utc_and_offset(start.and_time(start_time), Utc),
@@ -768,8 +768,94 @@ fn normalize_metric_events_metrics(raw: Option<Value>) -> AppResult<Vec<MetricEv
 async fn run_metrics_query_spec(
     conn: &libsql::Connection,
     spec: &MetricEventsQuerySpec,
+    live_rollups_enabled: bool,
 ) -> AppResult<Value> {
     let (where_clause, mut binds) = build_metric_events_where(spec)?;
+    let compatible = !matches!(spec.interval.as_deref(), Some("minute" | "hour"))
+        && spec.groups.iter().all(|g| matches!(g.field.as_str(), "event" | "tenant_id"))
+        && (spec.filter.is_null() || spec.filter.as_object().is_some_and(|filter| {
+            filter.is_empty() || (filter.len() == 1 && filter.get("tenant_id").is_some_and(Value::is_string))
+        }))
+        && spec.metrics.iter().all(|metric| {
+            (metric.op == "count" && metric.field == "*")
+                || (metric.field == "value"
+                    && matches!(metric.op.as_str(), "count" | "sum" | "avg" | "min" | "max"))
+        });
+    let monthly_ok = compatible && matches!(spec.interval.as_deref(), None | Some("month" | "year"));
+    let bucket_end = "strftime('%Y-%m-%dT%H:%M:%fZ', bucket,
+        CASE kind WHEN 'monthly' THEN '+1 month' ELSE '+1 day' END, '-0.001 seconds')";
+    let mut warnings = metric_events_warnings(spec);
+    let coverage_sql = format!(
+        "SELECT 1 FROM __kdb_metric_rollups
+         WHERE kind IN ('daily', 'monthly') AND bucket <= substr(?1, 1, 10)
+           AND date(bucket, CASE kind WHEN 'monthly' THEN '+1 month' ELSE '+1 day' END)
+               > substr(?2, 1, 10)
+           AND (NOT ?3 OR (kind = 'monthly' AND NOT ?4)
+                OR bucket || 'T00:00:00.000Z' < ?2 OR {bucket_end} > ?1)
+         UNION ALL
+         SELECT 1 FROM __kdb_metric_rollup_progress
+         WHERE key = 'expired_month' AND date(day, '+1 month') > substr(?2, 1, 10)
+         LIMIT 1"
+    );
+    let mut coverage = conn.query(&coverage_sql, libsql::params![
+        spec.end.as_str(), spec.start.as_str(), i64::from(compatible), i64::from(monthly_ok)
+    ]).await.map_err(|e| AppError::Internal(format!("metrics coverage check failed: {e}")))?;
+    if coverage.next().await.map_err(|e| AppError::Internal(format!("metrics coverage read failed: {e}")))?.is_some() {
+        warnings.push(json!({
+            "code": "incomplete_history",
+            "message": "This range may include expired events or summaries that cannot answer this query."
+        }));
+    }
+    drop(coverage);
+
+    let (prefix, source) = if compatible {
+        // A clean live bucket covers the entire UTC day. Query only the gaps in
+        // that coverage so SQLite can skip covered raw events using the time index.
+        let sql = format!(
+            "WITH usable AS (
+                SELECT * FROM __kdb_metric_rollups r
+                WHERE bucket BETWEEN substr(?1, 1, 10) AND substr(?2, 1, 10)
+                  AND bucket || 'T00:00:00.000Z' >= ?1 AND {bucket_end} <= ?2
+                  AND (
+                    kind = 'daily' OR (kind = 'monthly' AND ?3)
+                    OR (kind = 'live' AND ?4 AND NOT EXISTS (
+                        SELECT 1 FROM __kdb_metric_rollup_dirty WHERE day = r.bucket
+                    ))
+                )
+            ), boundaries AS (
+                SELECT ?1 AS start_ts, ?1 AS resume_ts
+                UNION ALL
+                SELECT bucket || 'T00:00:00.000Z', date(bucket, '+1 day') || 'T00:00:00.000Z'
+                FROM usable WHERE kind = 'live' GROUP BY bucket
+                UNION ALL
+                SELECT ?2 || '~', NULL
+            ), gaps AS (
+                SELECT lag(resume_ts) OVER (ORDER BY start_ts, resume_ts) AS gap_start,
+                       start_ts AS gap_end
+                FROM boundaries
+            ), metric_source AS (
+                SELECT event, ts, tenant_id, 1 AS hits, value AS sum_value,
+                       value AS min_value, value AS max_value
+                FROM gaps CROSS JOIN __kdb_metric_events raw
+                WHERE gap_start < gap_end AND raw.ts >= gap_start AND raw.ts < gap_end
+                  AND raw.ts <= ?2
+                UNION ALL
+                SELECT event, bucket || 'T00:00:00.000Z', nullif(tenant, ''),
+                       hits, sum_value, min_value, max_value FROM usable
+            )"
+        );
+        let mut source_binds = vec![
+            libsql::Value::Text(spec.start.clone()),
+            libsql::Value::Text(spec.end.clone()),
+            libsql::Value::Integer(i64::from(monthly_ok)),
+            libsql::Value::Integer(i64::from(live_rollups_enabled)),
+        ];
+        source_binds.append(&mut binds);
+        binds = source_binds;
+        (sql, "metric_source")
+    } else {
+        (String::new(), "__kdb_metric_events")
+    };
     let mut selects = Vec::<String>::new();
     let mut group_exprs = Vec::<String>::new();
     if let Some(interval) = spec.interval.as_deref() {
@@ -785,7 +871,18 @@ async fn run_metrics_query_spec(
     for metric in &spec.metrics {
         selects.push(format!(
             "{} AS {}",
-            metric_events_metric_expr(metric)?,
+            if compatible {
+                match metric.op.as_str() {
+                    "count" => "coalesce(sum(hits), 0)",
+                    "sum" => "sum(sum_value)",
+                    "avg" => "sum(sum_value) / sum(hits)",
+                    "min" => "min(min_value)",
+                    "max" => "max(max_value)",
+                    _ => unreachable!("validated rollup operator"),
+                }.to_string()
+            } else {
+                metric_events_metric_expr(metric)?
+            },
             quote_ident(metric.alias.as_str())?
         ));
     }
@@ -798,7 +895,7 @@ async fn run_metrics_query_spec(
     binds.push(libsql::Value::Integer(spec.limit));
     binds.push(libsql::Value::Integer(spec.offset));
     let sql = format!(
-        "SELECT {} FROM __kdb_metric_events WHERE {where_clause}{group_by} ORDER BY {order_by} LIMIT ? OFFSET ?",
+        "{prefix} SELECT {} FROM {source} WHERE {where_clause}{group_by} ORDER BY {order_by} LIMIT ? OFFSET ?",
         selects.join(", ")
     );
 
@@ -879,7 +976,7 @@ async fn run_metrics_query_spec(
         "labels": metric_events_result_labels(spec),
         "count": items.len(),
         "items": items,
-        "warnings": metric_events_warnings(spec)
+        "warnings": warnings
     }))
 }
 
@@ -1351,5 +1448,65 @@ fn parse_metric_events_cache_policy(
             })?;
             Ok(Some(CachePolicy::CustomTtl(ttl)))
         }
+    }
+}
+
+#[cfg(test)]
+mod metric_rollup_tests {
+    use super::*;
+    use crate::storage::{metric_rollups::RollupPolicy, reaper::reap_conn, schema::init_schema_with_retry};
+
+    #[tokio::test]
+    async fn metric_history_survives_compaction_and_late_events() {
+        let db = libsql::Builder::new_local(":memory:").build().await.unwrap();
+        let conn = db.connect().unwrap();
+        init_schema_with_retry(&conn, false).await.unwrap();
+        let today = Utc::now().date_naive();
+        let day = today - Duration::days(45);
+        let month_start = day.with_day(1).unwrap();
+        let month_end = month_start.checked_add_months(chrono::Months::new(1)).unwrap()
+            - Duration::days(1);
+        let insert = |id: &'static str, value: f64| {
+            let ts = format!("{day}T23:59:59.999Z");
+            let conn = &conn;
+            async move {
+                conn.execute(
+                    "INSERT INTO __kdb_metric_events (id, event, ts, tenant_id, value)
+                     VALUES (?, 'requests', ?, 'tenant-a', ?)",
+                    libsql::params![id, ts, value],
+                ).await.unwrap();
+            }
+        };
+        insert("first", 2.0).await;
+        let mut spec = MetricEventsQuerySpec {
+            alias: "default".into(), label: "Requests".into(), events: vec!["requests".into()],
+            range: None, start: format!("{month_start}T00:00:00.000Z"),
+            end: format!("{month_end}T23:59:59.999Z"), interval: Some("month".into()),
+            bucket_label: None, filter: json!({"tenant_id": "tenant-a"}), groups: vec![],
+            metrics: vec![
+                MetricEventsMetricSpec { op: "count".into(), field: "*".into(), alias: "hits".into(), label: "Hits".into() },
+                MetricEventsMetricSpec { op: "avg".into(), field: "value".into(), alias: "mean".into(), label: "Mean".into() },
+            ],
+            sort: None, limit: 10, offset: 0,
+        };
+        reap_conn(&conn, None, RollupPolicy::default()).await.unwrap();
+        assert_eq!(run_metrics_query_spec(&conn, &spec, true).await.unwrap()["items"][0]["metrics"]["hits"], 1);
+        insert("late", 6.0).await;
+        let data = run_metrics_query_spec(&conn, &spec, true).await.unwrap();
+        assert_eq!(data["items"][0]["metrics"], json!({"hits": 2, "mean": 4.0}));
+
+        let policy = RollupPolicy { raw_days: 1, daily_days: 1, ..Default::default() };
+        reap_conn(&conn, None, policy).await.unwrap();
+        insert("after-compaction", 10.0).await;
+        let data = run_metrics_query_spec(&conn, &spec, true).await.unwrap();
+        assert_eq!(data["items"][0]["metrics"], json!({"hits": 3, "mean": 6.0}));
+        reap_conn(&conn, None, policy).await.unwrap();
+        spec.interval = Some("year".into());
+        let data = run_metrics_query_spec(&conn, &spec, false).await.unwrap();
+        assert_eq!(data["items"][0]["metrics"], json!({"hits": 3, "mean": 6.0}));
+        spec.interval = Some("hour".into());
+        let data = run_metrics_query_spec(&conn, &spec, true).await.unwrap();
+        assert_eq!(data["count"], 0);
+        assert_eq!(data["warnings"][0]["code"], "incomplete_history");
     }
 }

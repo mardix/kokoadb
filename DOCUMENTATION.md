@@ -4624,11 +4624,19 @@ Aggregates metric events into one or many labeled result sets.
 
 | Input | Accepted values |
 |---|---|
-| `start` / `end` | RFC3339 UTC datetime, or `YYYY-MM-DD`. `start` expands to `00:00:00Z`; `end` expands to `23:59:59Z`. |
+| `start` / `end` | RFC3339 UTC datetime, or `YYYY-MM-DD`. `start` expands to `00:00:00.000Z`; `end` expands to `23:59:59.999Z`. |
 | `range` (rolling) | `24h`, `7d`, `3days`, `2weeks`, `4months`, `1year` — meaning `now - range` → `now`. |
 | `range` (calendar) | `today`, `yesterday`, `this_week`, `last_week`, `this_month`, `last_month`, `this_year`, `last_year` — snapped to UTC calendar boundaries. |
 
 Dash aliases are normalized to underscores: `last-month` → `last_month`.
+
+#### Rollups and retention
+
+Rollups are enabled by default. The database reaper summarizes completed UTC days by event and tenant, keeping recent raw events for hourly queries and arbitrary filters. Existing history is processed in bounded bucket passes. Late events refresh recent summaries or are combined with retained history without double-counting.
+
+After 90 days by default, raw events are compacted into daily totals. After 730 days, fully aged calendar months of daily totals are compacted into monthly totals. Monthly totals expire after 1825 days, rounded to whole months. Each compaction writes the destination and deletes the source in a single transaction. A maintenance backlog can keep source data past the configured age. A value of `0` keeps the corresponding tier indefinitely. Setting `KOKOADB_METRIC_EVENTS_ROLLUPS_ENABLED=false` pauses rollup maintenance and pruning. Compatible queries can still use previously compacted history.
+
+Rollups support `count` of `*` and `count`, `sum`, `avg`, `min`, and `max` of `value`. Queries may group by event or tenant and use a simple tenant equality filter. Monthly summaries answer monthly, yearly, or unbucketed totals over full months. Hourly, custom dimension, and distinct queries use raw events. A query that overlaps history whose retained granularity cannot answer it may return `incomplete_history` in its warnings. Use calendar-aligned dates for historical reports. No separate yearly storage is needed.
 
 #### Metric operations
 
@@ -4682,8 +4690,8 @@ Enabled by default with `KOKOADB_METRIC_EVENTS_CACHE_TTL_SECS=30`. `metrics_inge
         "alias": "api_requests",
         "label": "API Requests",
         "range": null,
-        "start": "2026-06-14T00:00:00Z",
-        "end": "2026-06-14T23:59:59Z",
+        "start": "2026-06-14T00:00:00.000Z",
+        "end": "2026-06-14T23:59:59.999Z",
         "interval": "hour",
         "labels": {
           "groups": {"bucket": "Bucket", "bucket_label": "Bucket Label", "endpoint": "Endpoint"},
@@ -5069,6 +5077,10 @@ The system catalog lives at `${KOKOADB_DATA_DIR}/__kdb_system.db` and is always 
 
 The background reaper cadence also snapshots active databases into the catalog. Historical stats and events are retained for `KOKOADB_SYSTEM_RETENTION_DAYS` (default 14); inventory rows remain.
 
+Service startup, listener failures, background worker errors, and accepted-write failures emit structured JSON to stderr and are recorded in the catalog when available. Omit `db` on `system_list_db_events` to include instance-wide events such as `service.started` and `reaper.failed`. Supply `db` to see events scoped to that database, such as a queued write failure.
+
+Rust panics emit a `service.panic` JSON event to stderr and retain Rust's normal panic output. For an out-of-memory kill, a forced stop, or a host failure, use the container runtime's logs and exit status since Kokoa may have no opportunity to emit an event.
+
 ```json
 { "operation": "system_get_inventory", "payload": {"limit": 100, "offset": 0} }
 { "operation": "system_refresh_inventory", "payload": {} }
@@ -5235,7 +5247,10 @@ Writer leases, WAL segment size, flush cadence, safe hydrate, integrity checks, 
 | `KOKOADB_DELETE_DEFAULT_TTL_SECS` | empty | Default soft-delete TTL when the request does not provide one. |
 | `KOKOADB_SYSTEM_RETENTION_DAYS` | `14` | System-catalog stats/event retention. Inventory rows remain. |
 | `KOKOADB_METRIC_EVENTS_CACHE_TTL_SECS` | `30` | Metrics-query cache TTL; `0` disables metrics caching. |
-| `KOKOADB_METRIC_EVENTS_RETENTION_DAYS` | empty | Raw metric-event retention; empty keeps events indefinitely. |
+| `KOKOADB_METRIC_EVENTS_ROLLUPS_ENABLED` | `true` | Enable rollup maintenance and metric pruning. |
+| `KOKOADB_METRIC_EVENTS_RETENTION_DAYS` | `90` | Raw event retention before daily compaction; `0` keeps raw events indefinitely. |
+| `KOKOADB_METRIC_EVENTS_DAILY_RETENTION_DAYS` | `730` | Daily retention before monthly compaction; `0` keeps daily summaries indefinitely. |
+| `KOKOADB_METRIC_EVENTS_MONTHLY_RETENTION_DAYS` | `1825` | Monthly summary retention; `0` keeps monthly summaries indefinitely. |
 
 ### Identity
 

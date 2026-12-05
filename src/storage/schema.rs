@@ -133,6 +133,34 @@ CREATE TABLE IF NOT EXISTS __kdb_metric_events (
     _size_bytes INTEGER
 ) STRICT;
 
+CREATE TABLE IF NOT EXISTS __kdb_metric_rollups (
+    kind TEXT NOT NULL,
+    bucket TEXT NOT NULL,
+    event TEXT NOT NULL,
+    tenant TEXT NOT NULL,
+    hits INTEGER NOT NULL,
+    sum_value REAL NOT NULL,
+    min_value REAL NOT NULL,
+    max_value REAL NOT NULL,
+    PRIMARY KEY (kind, bucket, event, tenant)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS __kdb_metric_rollup_dirty (
+    day TEXT PRIMARY KEY
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS __kdb_metric_rollup_progress (
+    key TEXT PRIMARY KEY,
+    day TEXT NOT NULL
+) STRICT;
+
+CREATE TRIGGER IF NOT EXISTS trg_metric_rollup_dirty AFTER INSERT ON __kdb_metric_events
+BEGIN
+    INSERT OR IGNORE INTO __kdb_metric_rollup_dirty(day) VALUES (substr(NEW.ts, 1, 10));
+END;
+
+CREATE INDEX IF NOT EXISTS idx__kdb_metric_events_ts ON __kdb_metric_events(ts);
+
 CREATE TABLE IF NOT EXISTS __kdb_metrics_catalog (
     type TEXT NOT NULL,
     name TEXT NOT NULL,

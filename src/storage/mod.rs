@@ -5,6 +5,7 @@ pub mod backup;
 pub mod db_path;
 pub mod local;
 pub mod manager;
+pub mod metric_rollups;
 pub mod reaper;
 pub mod s3_wal;
 pub mod schema;

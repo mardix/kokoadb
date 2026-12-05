@@ -61,7 +61,7 @@ pub struct AppState {
     pub metric_events_cache_enabled: bool,
     pub metric_events_cache_ttl_secs: u64,
     pub metric_events_insert_batch_size: usize,
-    pub metric_events_retention_days: Option<u64>,
+    pub metric_rollups: crate::storage::metric_rollups::RollupPolicy,
     pub metric_events_query_default_limit: usize,
     pub metric_events_query_max_limit: usize,
     pub identity_create_max_batch: usize,
@@ -256,7 +256,7 @@ impl AppState {
         metric_events_cache_enabled: bool,
         metric_events_cache_ttl_secs: u64,
         metric_events_insert_batch_size: usize,
-        metric_events_retention_days: Option<u64>,
+        metric_rollups: crate::storage::metric_rollups::RollupPolicy,
         metric_events_query_default_limit: usize,
         metric_events_query_max_limit: usize,
         strict_mutation_operators: bool,
@@ -314,7 +314,7 @@ impl AppState {
             metric_events_cache_enabled,
             metric_events_cache_ttl_secs: metric_events_cache_ttl_secs.max(1),
             metric_events_insert_batch_size: metric_events_insert_batch_size.max(1),
-            metric_events_retention_days,
+            metric_rollups,
             metric_events_query_default_limit: metric_events_query_default_limit.max(1),
             metric_events_query_max_limit: metric_events_query_max_limit.max(1),
             identity_create_max_batch: identity_create_max_batch.max(1),
@@ -771,7 +771,9 @@ impl AppState {
                             state.clear_pending_if_current(&db_path, &revisions);
                         } else if let Err(err) = result {
                             state.clear_pending_if_current(&db_path, &revisions);
-                            eprintln!("write-queue apply error for {}: {}", db_path, err);
+                            crate::system_log::error(
+                                state.system_catalog.as_ref(), "write_queue.failed", Some(&db_path), err,
+                            ).await;
                         }
                     }
                     QueuedWriteMode::Accepted | QueuedWriteMode::Committed => {
@@ -784,17 +786,19 @@ impl AppState {
                         if let Some(response_tx) = item.response_tx {
                             let _ = response_tx.send(result);
                         } else if let Err(err) = result {
-                            eprintln!("write-queue apply error for {}: {}", db_path, err);
+                            crate::system_log::error(
+                                state.system_catalog.as_ref(), "write_queue.failed", Some(&db_path), err,
+                            ).await;
                         } else if let Ok(response) = result {
                             if response.status != "success" {
-                                let errors = response.data.as_ref()
-                                    .and_then(|data| data.get("results"))
-                                    .and_then(serde_json::Value::as_array)
-                                    .map(|results| results.iter()
-                                        .filter(|item| item.get("status").and_then(serde_json::Value::as_str) == Some("error"))
-                                        .cloned().collect::<Vec<_>>())
-                                    .unwrap_or_default();
-                                eprintln!("write-queue apply {} for {}: {}", response.status, db_path, serde_json::json!(errors));
+                                let failed = response.data.as_ref().and_then(|data| data.get("failed"))
+                                    .and_then(serde_json::Value::as_u64);
+                                crate::system_log::error(
+                                    state.system_catalog.as_ref(),
+                                    "write_queue.batch_failed",
+                                    Some(&db_path),
+                                    format!("queued operation returned {} (failed items: {failed:?})", response.status),
+                                ).await;
                             }
                         }
                     }

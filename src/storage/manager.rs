@@ -107,7 +107,7 @@ impl MultiDbManager {
     pub async fn run_ttl_reaper(
         &self,
         __kdb_archive_ttl_secs: Option<u64>,
-        metric_events_retention_days: Option<u64>,
+        metric_rollups: crate::storage::metric_rollups::RollupPolicy,
         max_concurrency: usize,
     ) -> AppResult<ReaperStats> {
         match &self.backend {
@@ -115,7 +115,7 @@ impl MultiDbManager {
                 engine
                     .run_ttl_reaper(
                         __kdb_archive_ttl_secs,
-                        metric_events_retention_days,
+                        metric_rollups,
                         max_concurrency,
                     )
                     .await
@@ -124,7 +124,7 @@ impl MultiDbManager {
                 engine
                     .run_ttl_reaper(
                         __kdb_archive_ttl_secs,
-                        metric_events_retention_days,
+                        metric_rollups,
                         max_concurrency,
                     )
                     .await
