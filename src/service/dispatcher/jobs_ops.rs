@@ -941,6 +941,9 @@ async fn process_next_fts_job_for_db(
     let job_type: String = row
         .get(1)
         .map_err(|e| AppError::Internal(format!("fts worker decode failed: {e}")))?;
+    // Release the SELECT before the drop job changes the SQLite schema.
+    drop(row);
+    drop(rows);
 
     let claimed = conn
         .execute(

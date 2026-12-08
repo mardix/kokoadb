@@ -1,21 +1,27 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { connectionScopedKey, useAdmin } from '../context/AdminContext.jsx';
 import { crudPreset } from '../lib/presets.js';
 import { bestRows, extractArray, flattenRow, formatCell, rowColumns } from '../lib/results.js';
-import { pretty, tryParseJson } from '../lib/format.js';
-import { uploadPresignedFile } from '../lib/api.js';
+import { cleanPayload, formatBytes, formatNumber, formatTimestamp, pretty, tryParseJson } from '../lib/format.js';
+import { formatStructuredDocument, parseStructuredDocument } from '../lib/structuredDocument.js';
+import { buildDbDirectoryTree, buildDbFolderView, dbLabel, inventoryFolderParts } from '../lib/inventoryFolders.js';
 import { Field } from './SettingsPanel.jsx';
 import { JsonEditor, formatJsonText } from './JsonEditor.jsx';
+import { StructuredEditor } from './StructuredEditor.jsx';
 import { PageHeader } from './Layout.jsx';
 import { MetricsEventsPanel } from './MetricsEventsConsole.jsx';
 import { ResponsePanel } from './ResponsePanel.jsx';
 import { FtsIndexPanel } from './FullTextSearchPanel.jsx';
 import { DocumentUiEditor } from './DocumentUiEditor.jsx';
-import { DataBrowserFrame, DataBrowserTabs } from './DataBrowserFrame.jsx';
+import { DocumentDrawer } from './DocumentDrawer.jsx';
+import { DataBrowserFrame } from './DataBrowserFrame.jsx';
 import { KokoaIcon } from './KokoaIcon.jsx';
+import { WorkspaceActions, WorkspaceDialog, WorkspaceQuery } from './WorkspaceControls.jsx';
+import { DbAdminPanel } from './DbAdminPanel.jsx';
+import { DbOverviewPanel } from './DbOverviewPanel.jsx';
+import { DbStatsPanel } from './DbStatsPanel.jsx';
 
-const operations = ['query', 'multi_query', 'insert', 'update', 'upsert', 'delete', 'count', 'aggregate', 'transaction', 'custom'];
 const SYSTEM_SETTINGS_NAMESPACE = '__system_settings';
 const DEFAULT_DOCUMENT_TABLE_PREFERENCES = {
   columnOrder: [],
@@ -23,9 +29,20 @@ const DEFAULT_DOCUMENT_TABLE_PREFERENCES = {
   topLevelOnly: true,
   defaultSort: '_created_at desc'
 };
+const DEFAULT_REQUEST_FORMAT = 'yaml';
+const DEFAULT_DOCUMENT_QUERY = {
+  search: '',
+  filterText: '{}',
+  sort: '_created_at desc',
+  page: '1',
+  perPage: '25',
+  userId: '',
+  attachUsers: false,
+  attachUserFields: 'id, first_name, last_name, profile_photo'
+};
 const dbTabs = [
   { id: 'overview', label: 'Overview' },
-  { id: 'crud', label: 'Data' },
+  { id: 'crud', label: 'DocumentDB' },
   { id: 'identity', label: 'Identity' },
   { id: 'files', label: 'Files' },
   { id: 'metrics', label: 'Metrics' },
@@ -38,7 +55,7 @@ const dbTabs = [
 ];
 const dbSectionHeaders = {
   crud: {
-    eyebrow: 'Data',
+    eyebrow: 'DocumentDB',
     description: 'Browse namespaces, inspect documents, build structured queries, and search FTS5 indexes.'
   },
   identity: {
@@ -90,23 +107,18 @@ export function DbCrudConsole() {
   const [route, setRoute] = useState(() => parseCrudHash(window.location.hash));
   const [newDb, setNewDb] = useState(settings.db || 'projects/db01.main');
   const [dbSearch, setDbSearch] = useState('');
-  const [operation, setOperation] = useState('query');
-  const [requestText, setRequestText] = useState(() => pretty(crudPreset('query', settings.db, settings.namespace)));
+  const [requestText, setRequestText] = useState(() => formatStructuredDocument(crudPreset('query', settings.db, settings.namespace), DEFAULT_REQUEST_FORMAT));
+  const [requestFormat, setRequestFormat] = useState(DEFAULT_REQUEST_FORMAT);
   const [response, setResponse] = useState(null);
   const [dbs, setDbs] = useState([]);
   const [namespaces, setNamespaces] = useState([]);
   const [requestOpen, setRequestOpen] = useState(true);
-  const [presetOpen, setPresetOpen] = useState(false);
   const [createModalOpen, setCreateModalOpen] = useState(false);
-  const [dbStats, setDbStats] = useState(null);
-  const [dataCount, setDataCount] = useState(null);
-  const [dbStatsRollups, setDbStatsRollups] = useState([]);
+  const [dbSummary, setDbSummary] = useState(null);
   const [entryModal, setEntryModal] = useState(null);
-  const [namespaceTabs, setNamespaceTabs] = useState([]);
   const [documentPage, setDocumentPage] = useState(1);
   const [documentPageSize, setDocumentPageSize] = useState(25);
   const [selectedIds, setSelectedIds] = useState([]);
-  const [lastOperation, setLastOperation] = useState('query');
   const [batchModal, setBatchModal] = useState(null);
   const [responseDurationMs, setResponseDurationMs] = useState(null);
   const [documentSort, setDocumentSort] = useState('_created_at desc');
@@ -114,27 +126,35 @@ export function DbCrudConsole() {
   const [requestHistory, setRequestHistory] = useState(() => loadRequestHistory(connectionStorageKey));
   const [historyOpen, setHistoryOpen] = useState(false);
   const [rowDrawer, setRowDrawer] = useState(null);
+  const [drawerStartsEditing, setDrawerStartsEditing] = useState(false);
   const [modalReturnRow, setModalReturnRow] = useState(null);
-  const [lifecycleModal, setLifecycleModal] = useState(null);
   const [datastoreView, setDatastoreView] = useState('home');
-  const [datastoreWizardOpen, setDatastoreWizardOpen] = useState(true);
-  const [datastoreQuery, setDatastoreQuery] = useState({
-    search: '',
-    filterText: '{}',
-    sort: '_created_at desc',
-    page: '1',
-    perPage: '25',
-    userId: '',
-    attachUsers: false,
-    attachUserFields: 'id, first_name, last_name, profile_photo'
-  });
-  const [documentFilter, setDocumentFilter] = useState({});
+  const [datastoreNamespace, setDatastoreNamespace] = useState('');
+  const [datastoreQuery, setDatastoreQuery] = useState(DEFAULT_DOCUMENT_QUERY);
+  const [appliedDocumentQuery, setAppliedDocumentQuery] = useState(DEFAULT_DOCUMENT_QUERY);
+  const [documentResult, setDocumentResult] = useState(null);
+  const datastoreQueryButton = useRef(null);
+  const datastoreQueryId = useId();
+  const documentLoadRef = useRef(0);
+  const namespaceLoadRef = useRef(0);
+  const statsLoadRef = useRef(0);
   const [dbInventoryMeta, setDbInventoryMeta] = useState(() => loadDbInventoryCache(connectionStorageKey));
   const [dbInventoryRefreshing, setDbInventoryRefreshing] = useState(false);
+  const [dbInventoryError, setDbInventoryError] = useState('');
+  const inventoryRequestRef = useRef(0);
   const loadedDbRef = useRef('');
   const namespacesDbRef = useRef('');
   const datastoreHomeLoadRef = useRef('');
   const activeDb = route.db || settings.db;
+  const statsScope = JSON.stringify([connectionStorageKey, activeDb]);
+  const currentSummary = dbSummary?.scope === statsScope ? dbSummary : null;
+
+  useEffect(() => {
+    setRowDrawer(null);
+    setEntryModal(null);
+    setBatchModal(null);
+    setModalReturnRow(null);
+  }, [activeDb, route.tab, connectionStorageKey]);
 
   useEffect(() => {
     const cached = loadDbInventoryCache(connectionStorageKey);
@@ -147,13 +167,20 @@ export function DbCrudConsole() {
     }
     setRequestHistory(loadRequestHistory(connectionStorageKey));
     setDbSearch('');
-    setNamespaceTabs([]);
+    setDocumentResult(null);
+    setDatastoreView('home');
+    setDatastoreNamespace('');
     setNamespaces([]);
     setActiveNamespaces([]);
     namespacesDbRef.current = '';
-    void listDbs({ silent: true, background: true });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [connectionStorageKey]);
+
+  useEffect(() => {
+    void listDbs({ silent: true });
+    // Refresh on entry or return, never on folder changes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [connectionStorageKey, route.mode]);
 
   useEffect(() => {
     const onHashChange = () => setRoute(parseCrudHash(window.location.hash));
@@ -169,10 +196,18 @@ export function DbCrudConsole() {
   }, [route.mode, route.tab, route.db]);
 
   useEffect(() => {
+    if (route.mode === 'db' && route.db && settings.db !== route.db) updateSetting('db', route.db);
+  }, [route.db, route.mode, settings.db, updateSetting]);
+
+  useEffect(() => {
     if (route.mode === 'db' && route.db) {
       setNewDb(route.db);
-      if (settings.db !== route.db) updateSetting('db', route.db);
       if (loadedDbRef.current !== route.db) {
+        documentLoadRef.current += 1;
+        namespaceLoadRef.current += 1;
+        setDocumentResult(null);
+        setDatastoreNamespace('');
+        if (route.tab !== 'fts') setDatastoreView('home');
         loadedDbRef.current = route.db;
         namespacesDbRef.current = '';
         setNamespaces([]);
@@ -190,12 +225,14 @@ export function DbCrudConsole() {
     setNamespaces([]);
     setActiveNamespaces([]);
     return undefined;
-  }, [route.db, route.mode, settings.db, setActiveNamespaces]);
+  }, [route.db, route.mode, setActiveNamespaces]);
 
   useEffect(() => {
-    if (route.mode !== 'db' || !route.db || operation === 'custom') return;
-    setRequestText(pretty(crudPreset(operation, route.db, settings.namespace)));
-  }, [operation, route.db, route.mode, settings.namespace]);
+    if (!route.db) return;
+    setRequestText(formatStructuredDocument(crudPreset('query', route.db, settings.namespace), requestFormat));
+    // Keep the raw draft independent of DocumentDB namespace changes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [route.db]);
 
   useEffect(() => {
     if (!namespaceIntent?.at) return;
@@ -206,20 +243,21 @@ export function DbCrudConsole() {
 
   useEffect(() => {
     if (route.mode !== 'db' || !['overview', 'stats'].includes(route.tab) || !activeDb) return;
-    void loadDbStats();
-  }, [route.mode, route.tab, activeDb]);
+    void loadDbStats(route.tab === 'stats');
+  }, [route.mode, route.tab, activeDb, connectionStorageKey]);
 
   useEffect(() => {
-    if (route.mode !== 'db' || route.tab !== 'crud' || datastoreView !== 'home' || namespacesDbRef.current !== activeDb || !activeNamespaces.length) {
+    if (route.mode !== 'db' || route.tab !== 'crud') {
       datastoreHomeLoadRef.current = '';
       return;
     }
+    if (!['home', 'query'].includes(datastoreView) || namespacesDbRef.current !== activeDb || !activeNamespaces.length) return;
     const available = activeNamespaces.map(namespaceLabel).filter(Boolean);
-    const namespace = available.includes(settings.namespace) ? settings.namespace : available[0];
+    const namespace = [datastoreNamespace, settings.namespace].find((name) => available.includes(name)) || available[0];
     const loadKey = namespace ? `${activeDb}:${namespace}` : '';
     if (loadKey && datastoreHomeLoadRef.current !== loadKey) {
       datastoreHomeLoadRef.current = loadKey;
-      void openNamespace(namespace);
+      void openNamespace(namespace, { keepView: datastoreView === 'query' });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [route.mode, route.tab, datastoreView, activeDb, activeNamespaces.length]);
@@ -227,47 +265,37 @@ export function DbCrudConsole() {
   const activeDbInfo = dbs.find((db) => dbLabel(db) === activeDb) || null;
   const sectionHeader = dbSectionHeaders[route.tab] || null;
   const isHome = route.mode !== 'db' || !route.db;
-  const responseRows = bestRows(response);
+  const selectedNamespace = namespacesDbRef.current === activeDb
+    ? activeNamespaces.map(namespaceLabel).find((namespace) => namespace && namespace === datastoreNamespace) || ''
+    : '';
+  const datastorePreview = datastoreView === 'query' && selectedNamespace
+    ? buildDocumentQueryRequest(activeDb, selectedNamespace, datastoreQuery)
+    : null;
+  const activeDocumentResult = documentResult?.db === activeDb && documentResult.namespace === selectedNamespace ? documentResult : null;
 
   function selectDb(db) {
     navigateToDb(db);
   }
 
-  function applyPreset(nextOperation) {
-    setOperation(nextOperation);
-    if (nextOperation !== 'custom') setRequestText(pretty(crudPreset(nextOperation, settings.db, settings.namespace)));
+  function readGatewayRequest() {
+    if (!activeDb) throw new Error('Select a DB first');
+    const request = parseStructuredDocument(requestText, requestFormat);
+    if (!request || typeof request !== 'object' || Array.isArray(request)) throw new Error('The request body must be an object.');
+    return { ...request, db: activeDb };
   }
 
   async function runRequest() {
-    const [request, error] = tryParseJson(requestText);
-    if (error) return showToast(`Invalid JSON: ${error.message}`, true);
-    if (!activeDb) return showToast('Select a DB first', true);
-    request.db = activeDb;
+    let request;
+    try {
+      request = readGatewayRequest();
+    } catch (error) {
+      return showToast(error.message, true);
+    }
     await runStatusCall(async () => {
       const { data, durationMs } = await timedGateway(request);
       setResponse(data);
       setResponseDurationMs(durationMs);
-      setLastOperation(request.operation);
       rememberRequest(request);
-      if (request.operation === 'query') {
-        const filter = request.payload?.filter && typeof request.payload.filter === 'object' && !Array.isArray(request.payload.filter) ? request.payload.filter : {};
-        setSelectedIds([]);
-        setDocumentPage(Number(request.payload?.page || 1));
-        setDocumentPageSize(Number(request.payload?.per_page || request.payload?.limit || documentPageSize));
-        setDocumentSort(String(request.payload?.sort || documentSort));
-        setDocumentFilter(filter);
-        setDatastoreQuery({
-          search: String(request.payload?.search || ''),
-          filterText: pretty(filter),
-          sort: String(request.payload?.sort || documentSort || '_created_at desc'),
-          page: String(request.payload?.page || 1),
-          perPage: String(request.payload?.per_page || request.payload?.limit || documentPageSize),
-          userId: String(request.payload?._user_id || ''),
-          attachUsers: !!request.payload?.attach_users,
-          attachUserFields: Array.isArray(request.payload?.attach_user_fields) ? request.payload.attach_user_fields.join(', ') : 'id, first_name, last_name, profile_photo'
-        });
-      }
-      if (isConcreteNamespace(request.namespace)) updateSetting('namespace', request.namespace);
       return data;
     });
   }
@@ -287,120 +315,96 @@ export function DbCrudConsole() {
   }
 
   async function listDbs(opts = {}) {
+    const request = ++inventoryRequestRef.current;
     setDbInventoryRefreshing(true);
+    setDbInventoryError('');
     const runner = async () => {
-      const { data, durationMs } = await timedGateway({ operation: 'list_all_dbs', payload: {} });
-      const items = extractArray(data, ['data.items', 'data.dbs', 'items', 'dbs']);
-      const cached = saveDbInventoryCache(connectionStorageKey, items);
-      setDbs(items);
-      setDbInventoryMeta(cached);
-      setResponse(data);
-      setResponseDurationMs(durationMs);
-      setDbInventoryRefreshing(false);
-      return data;
-    };
-    if (opts.background || opts.silent) {
       try {
-        return await runner();
+        const { data, durationMs } = await timedGateway({ operation: 'list_all_dbs', payload: {} });
+        if (request !== inventoryRequestRef.current) return data;
+        const items = extractArray(data, ['data.items', 'data.dbs', 'items', 'dbs']);
+        const cached = saveDbInventoryCache(connectionStorageKey, items);
+        setDbs(items);
+        setDbInventoryMeta(cached);
+        if (!opts.silent) {
+          setResponse(data);
+          setResponseDurationMs(durationMs);
+        }
+        return data;
       } catch (error) {
-        setDbInventoryRefreshing(false);
-        if (!opts.silent) showToast(error.message || 'DB refresh failed', true);
+        if (request === inventoryRequestRef.current) {
+          setDbInventoryError(error.message || 'Could not refresh the inventory.');
+        }
+        if (!opts.silent) throw error;
         return null;
+      } finally {
+        if (request === inventoryRequestRef.current) setDbInventoryRefreshing(false);
       }
-    }
-    return runStatusCall(runner);
+    };
+    return opts.silent ? runner() : runStatusCall(runner);
   }
 
   async function listNamespaces(dbOverride) {
     const db = dbOverride || settings.db;
     if (!db) return showToast('Select a DB first', true);
+    const requestId = ++namespaceLoadRef.current;
     return runStatusCall(async () => {
-      const { data, durationMs } = await timedGateway({ db, operation: 'list_namespaces', payload: {} });
+      const data = await gateway({ db, operation: 'list_namespaces', payload: {} });
+      if (requestId !== namespaceLoadRef.current) return null;
       const items = extractArray(data, ['data.items', 'data.namespaces', 'items', 'namespaces']);
       namespacesDbRef.current = db;
       setNamespaces(items);
       setActiveNamespaces(items);
-      setResponse(data);
-      setResponseDurationMs(durationMs);
-      const current = items.find((item) => namespaceLabel(item) === settings.namespace);
-      const currentNamespace = current ? namespaceLabel(current) : '';
-      if (currentNamespace && db === activeDb && route.tab === 'crud' && namespaceTabs.includes(currentNamespace)) {
-        await loadNamespacePage(currentNamespace, 1, documentPageSize, { collapseRequest: true });
-      }
       return data;
     });
   }
 
-  async function loadDbStats() {
+  async function loadDbStats(includeHistory = false) {
     if (!activeDb) return showToast('Select a DB first', true);
+    const requestId = ++statsLoadRef.current;
     return runStatusCall(async () => {
-      const [live, history, inventory] = await Promise.all([
+      const [live, inventory, history] = await Promise.all([
         gateway({ db: activeDb, operation: 'get_db_stats', payload: {} }),
-        gateway({ db: activeDb, operation: 'query_db_stats', payload: { limit: 50 } }),
-        gateway({ db: activeDb, operation: 'get_data_count', payload: {} })
+        gateway({ db: activeDb, operation: 'get_data_count', payload: {} }),
+        includeHistory ? gateway({ db: activeDb, operation: 'query_db_stats', payload: { limit: 50 } }) : null
       ]);
-      setDbStats(live?.data || null);
-      setDataCount(inventory?.data || null);
-      setDbStatsRollups(extractArray(history, ['data.items', 'items']));
+      if (requestId !== statsLoadRef.current) return live;
+      setDbSummary((previous) => ({
+        scope: statsScope,
+        stats: live?.data || null,
+        dataCount: inventory?.data || null,
+        rollups: history
+          ? extractArray(history, ['data.items', 'items'])
+          : previous?.scope === statsScope ? previous.rollups : []
+      }));
       return live;
     });
   }
 
   async function snapshotDbStats() {
     if (!activeDb) return showToast('Select a DB first', true);
+    const requestId = statsLoadRef.current;
     return runStatusCall(async () => {
       const data = await gateway({ db: activeDb, operation: 'snapshot_db_stats', payload: {} });
-      setDbStats(data?.data?.snapshot || null);
-      await loadDbStats();
+      if (requestId === statsLoadRef.current) await loadDbStats(true);
       return data;
     });
   }
 
   function selectNamespace(namespace) {
+    setDatastoreNamespace(namespace);
     updateSetting('namespace', namespace);
-    if (operation !== 'custom') setRequestText(pretty(crudPreset(operation, settings.db, namespace)));
   }
 
-  async function openNamespace(namespace) {
+  async function openNamespace(namespace, { keepView = false } = {}) {
     datastoreHomeLoadRef.current = `${activeDb}:${namespace}`;
-    setDatastoreView('home');
-    const preferences = await loadDocumentTablePreferences(namespace);
-    await loadNamespacePage(namespace, 1, documentPageSize, { collapseRequest: true, filter: {}, sort: preferences.defaultSort });
-  }
-
-  function changeDatastoreView(view) {
-    setDatastoreView(view);
-    if (view !== 'home') return;
-    const available = activeNamespaces.map(namespaceLabel).filter(Boolean);
-    const namespace = available.includes(settings.namespace) ? settings.namespace : available[0];
-    if (namespace) {
-      datastoreHomeLoadRef.current = `${activeDb}:${namespace}`;
-      void openNamespace(namespace);
-    }
-  }
-
-  function selectQueryNamespace(namespace) {
-    selectNamespace(namespace);
-    ensureNamespaceTab(namespace);
-  }
-
-  function ensureNamespaceTab(namespace) {
-    if (!namespace) return;
-    setNamespaceTabs((prev) => prev.includes(namespace) ? prev : [...prev, namespace]);
-  }
-
-  function closeNamespaceTab(namespace) {
-    setNamespaceTabs((prev) => prev.filter((item) => item !== namespace));
-    if (settings.namespace === namespace) {
-      const next = namespaceTabs.find((item) => item !== namespace) || '';
-      if (next) void openNamespace(next);
-    }
+    if (!keepView) setDatastoreView('home');
+    return loadNamespacePage(namespace, 1, documentPageSize, { openNamespace: true });
   }
 
   async function loadDocumentTablePreferences(namespace) {
     const target = String(namespace || '').trim();
     if (!activeDb || !target || target === SYSTEM_SETTINGS_NAMESPACE) {
-      setDocumentTablePreferences(DEFAULT_DOCUMENT_TABLE_PREFERENCES);
       return DEFAULT_DOCUMENT_TABLE_PREFERENCES;
     }
     try {
@@ -411,17 +415,14 @@ export function DbCrudConsole() {
         payload: { filter: { _id: documentTablePreferenceId(target) }, limit: 1, force_db: true }
       });
       const item = bestRows(data)[0];
-      const preferences = normalizeDocumentTablePreferences(item?.preferences || item?.data?.preferences);
-      setDocumentTablePreferences(preferences);
-      return preferences;
+      return normalizeDocumentTablePreferences(item?.preferences || item?.data?.preferences);
     } catch (_) {
-      setDocumentTablePreferences(DEFAULT_DOCUMENT_TABLE_PREFERENCES);
       return DEFAULT_DOCUMENT_TABLE_PREFERENCES;
     }
   }
 
   async function saveDocumentTablePreferences(preferences) {
-    const target = String(settings.namespace || '').trim();
+    const target = selectedNamespace;
     const normalized = normalizeDocumentTablePreferences(preferences);
     if (!activeDb || !target || target === SYSTEM_SETTINGS_NAMESPACE) {
       setDocumentTablePreferences(normalized);
@@ -449,144 +450,87 @@ export function DbCrudConsole() {
 
   async function loadNamespacePage(namespace, page = documentPage, pageSize = documentPageSize, opts = {}) {
     if (!activeDb || !namespace) return;
-    const sort = opts.sort || documentSort || '_created_at desc';
-    const filter = opts.filter !== undefined ? opts.filter : documentFilter;
-    const userId = opts.userId !== undefined ? opts.userId : datastoreQuery.userId;
-    const search = opts.search !== undefined ? opts.search : datastoreQuery.search;
-    const attachUsers = opts.attachUsers !== undefined ? opts.attachUsers : datastoreQuery.attachUsers;
-    const attachUserFields = opts.attachUserFields !== undefined ? opts.attachUserFields : datastoreQuery.attachUserFields;
-    updateSetting('namespace', namespace);
-    ensureNamespaceTab(namespace);
-    setOperation('query');
-    if (opts.collapseRequest) setRequestOpen(false);
-    setPresetOpen(false);
-    setDocumentPage(page);
-    setDocumentPageSize(pageSize);
-    setDocumentSort(sort);
-    setDocumentFilter(filter && typeof filter === 'object' && !Array.isArray(filter) ? filter : {});
-    setDatastoreQuery((prev) => ({
-      ...prev,
-      search: String(search || ''),
-      filterText: pretty(filter && typeof filter === 'object' && !Array.isArray(filter) ? filter : {}),
-      sort,
-      page: String(page),
-      perPage: String(pageSize),
-      userId: String(userId || ''),
-      attachUsers: !!attachUsers,
-      attachUserFields: String(attachUserFields || 'id, first_name, last_name, profile_photo')
-    }));
-    setSelectedIds([]);
-    const request = {
-      db: activeDb,
-      operation: 'query',
-      namespace,
-      payload: {
-        filter: filter && typeof filter === 'object' && !Array.isArray(filter) ? filter : {},
-        search: userFormValue(search),
-        sort,
-        page,
-        per_page: pageSize,
-        _user_id: userFormValue(userId),
-        attach_users: attachUsers || undefined,
-        attach_user_fields: attachUsers ? splitCsv(attachUserFields) : undefined,
-        include_system_timestamps: true,
-        include_metadata: true
-      }
-    };
-    setRequestText(pretty(request));
-    if (route.tab !== 'crud') selectDbTab('crud');
-    await runStatusCall(async () => {
+    const requestId = ++documentLoadRef.current;
+    if (opts.openNamespace) {
+      selectNamespace(namespace);
+      setSelectedIds([]);
+    }
+    return runStatusCall(async () => {
+      const preferences = opts.openNamespace ? await loadDocumentTablePreferences(namespace) : null;
+      if (requestId !== documentLoadRef.current) return;
+      const query = {
+        ...(preferences ? DEFAULT_DOCUMENT_QUERY : appliedDocumentQuery),
+        ...(preferences ? { sort: preferences.defaultSort } : {}),
+        ...opts.query,
+        page: String(page),
+        perPage: String(pageSize)
+      };
+      const { request, error } = buildDocumentQueryRequest(activeDb, namespace, query);
+      if (error) throw new Error(error);
       const { data, durationMs } = await timedGateway(request);
-      setResponse(data);
-      setResponseDurationMs(durationMs);
-      setLastOperation('query');
+      if (requestId !== documentLoadRef.current) return data;
+      if (preferences) setDocumentTablePreferences(preferences);
+      setDocumentPage(request.payload.page);
+      setDocumentPageSize(request.payload.per_page);
+      setDocumentSort(request.payload.sort);
+      setAppliedDocumentQuery(query);
+      if (opts.syncDraft || preferences) setDatastoreQuery(query);
+      setDocumentResult({ db: activeDb, namespace, request, data, durationMs });
+      setSelectedIds([]);
       rememberRequest(request);
+      if (route.tab !== 'crud') selectDbTab('crud');
       return data;
     });
   }
 
   function refreshCurrentPage() {
-    if (!settings.namespace) return;
-    return loadNamespacePage(settings.namespace, documentPage, documentPageSize, { collapseRequest: true });
+    if (selectedNamespace) return loadNamespacePage(selectedNamespace);
+  }
+
+  async function refreshDatastore() {
+    const data = await listNamespaces(activeDb);
+    if (!data) return;
+    const names = extractArray(data, ['data.items', 'data.namespaces', 'items', 'namespaces']).map(namespaceLabel).filter(Boolean);
+    if (names.includes(selectedNamespace)) {
+      await refreshCurrentPage();
+    } else if (names.length) {
+      await openNamespace(names[0], { keepView: true });
+    } else {
+      documentLoadRef.current += 1;
+      datastoreHomeLoadRef.current = '';
+      setDocumentResult(null);
+      setSelectedIds([]);
+      setDatastoreView('home');
+      setDatastoreNamespace('');
+      updateSetting('namespace', '');
+    }
   }
 
   function resetDocumentView() {
-    if (!settings.namespace) return;
-    setSelectedIds([]);
-    void loadNamespacePage(settings.namespace, 1, 25, { collapseRequest: true, sort: documentTablePreferences.defaultSort, filter: {}, search: '' });
+    if (!selectedNamespace) return;
+    void loadNamespacePage(selectedNamespace, 1, documentPageSize, {
+      query: { ...DEFAULT_DOCUMENT_QUERY, sort: documentTablePreferences.defaultSort },
+      syncDraft: true
+    });
   }
 
   function updateDatastoreQuery(patch) {
     setDatastoreQuery((prev) => ({ ...prev, ...patch }));
   }
 
-  function buildDatastoreQueryRequest() {
-    if (!activeDb) {
-      showToast('Select a DB first', true);
-      return null;
+  function toggleDatastorePanel(view) {
+    if (datastoreView === view) {
+      setDatastoreView('home');
+      return;
     }
-    if (!settings.namespace) {
-      showToast('Select a namespace first', true);
-      return null;
-    }
-    const [filter, error] = tryParseJson(datastoreQuery.filterText || '{}');
-    if (error) {
-      showToast(`Invalid filter JSON: ${error.message}`, true);
-      return null;
-    }
-    if (!filter || typeof filter !== 'object' || Array.isArray(filter)) {
-      showToast('Filter must be a JSON object', true);
-      return null;
-    }
-    const page = Math.max(1, parseOptionalInt(datastoreQuery.page) || 1);
-    const perPage = Math.max(1, parseOptionalInt(datastoreQuery.perPage) || documentPageSize || 25);
-    const sort = String(datastoreQuery.sort || '').trim() || '_created_at desc';
-    return {
-      request: {
-        db: activeDb,
-        operation: 'query',
-        namespace: settings.namespace,
-        payload: {
-          filter,
-          search: userFormValue(datastoreQuery.search),
-          sort,
-          page,
-          per_page: perPage,
-          _user_id: userFormValue(datastoreQuery.userId),
-          attach_users: datastoreQuery.attachUsers || undefined,
-          attach_user_fields: datastoreQuery.attachUsers ? splitCsv(datastoreQuery.attachUserFields) : undefined,
-          include_system_timestamps: true,
-          include_metadata: true
-        }
-      },
-      filter,
-      search: datastoreQuery.search,
-      sort,
-      page,
-      perPage
-    };
-  }
-
-  function applyDatastoreQueryToRequest() {
-    const built = buildDatastoreQueryRequest();
-    if (!built) return;
-    setRequestText(pretty(built.request));
-    setOperation('query');
-    setRequestOpen(true);
+    setDatastoreView(view);
   }
 
   async function runDatastoreQuery() {
-    const built = buildDatastoreQueryRequest();
-    if (!built) return;
-    await loadNamespacePage(settings.namespace, built.page, built.perPage, {
-      collapseRequest: true,
-      sort: built.sort,
-      filter: built.filter,
-      search: built.search,
-      userId: datastoreQuery.userId,
-      attachUsers: datastoreQuery.attachUsers,
-      attachUserFields: datastoreQuery.attachUserFields
-    });
+    if (!selectedNamespace) return;
+    const { request, error } = buildDocumentQueryRequest(activeDb, selectedNamespace, datastoreQuery);
+    if (error) return showToast(error, true);
+    await loadNamespacePage(selectedNamespace, request.payload.page, request.payload.per_page, { query: datastoreQuery });
   }
 
   function openBatchAction(action) {
@@ -596,7 +540,7 @@ export function DbCrudConsole() {
     setBatchModal({
       action,
       ids: selectedIds,
-      namespace: settings.namespace,
+      namespace: selectedNamespace,
       ttlSeconds: action === 'set_ttl' ? '3600' : '',
       expiryBehavior: 'archive',
       dryRun: false
@@ -607,21 +551,14 @@ export function DbCrudConsole() {
     setEntryModal(null);
     const row = modalReturnRow;
     setModalReturnRow(null);
-    if (restoreDrawer && row && documentId(row)) setRowDrawer(row);
+    if (restoreDrawer && row && documentId(row)) openRowDrawer(row);
   }
 
   function closeBatchModal(restoreDrawer = true) {
     setBatchModal(null);
     const row = modalReturnRow;
     setModalReturnRow(null);
-    if (restoreDrawer && row && documentId(row)) setRowDrawer(row);
-  }
-
-  function closeLifecycleModal(restoreDrawer = true) {
-    setLifecycleModal(null);
-    const row = modalReturnRow;
-    setModalReturnRow(null);
-    if (restoreDrawer && row && documentId(row)) setRowDrawer(row);
+    if (restoreDrawer && row && documentId(row)) openRowDrawer(row);
   }
 
   function updateBatchModal(patch) {
@@ -629,9 +566,9 @@ export function DbCrudConsole() {
   }
 
   async function submitBatchAction() {
-    if (!batchModal || !activeDb || !batchModal.namespace) return;
+    if (!batchModal || !activeDb || !batchModal.namespace) return 'Select a database and namespace first.';
     const ids = batchModal.ids || [];
-    if (!ids.length) return showToast('Select at least one document first', true);
+    if (!ids.length) return 'Select at least one document first.';
     let request;
     if (batchModal.action === 'set_ttl') {
       request = {
@@ -645,7 +582,7 @@ export function DbCrudConsole() {
           dry_run: batchModal.dryRun || undefined
         })
       };
-      if (request.payload.ttl_seconds === undefined) return showToast('TTL seconds is required', true);
+      if (request.payload.ttl_seconds === undefined) return 'TTL seconds is required.';
     } else {
       request = {
         db: activeDb,
@@ -658,93 +595,48 @@ export function DbCrudConsole() {
         })
       };
     }
-    await runStatusCall(async () => {
+    try {
       const { data, durationMs } = await timedGateway(request);
       const restoreDrawer = Boolean(batchModal.dryRun) || (batchModal.action !== 'purge' && batchModal.action !== 'delete');
       closeBatchModal(restoreDrawer);
       if (batchModal.dryRun) {
-        setResponse(data);
-        setResponseDurationMs(durationMs);
-        setLastOperation(request.operation);
-        return data;
+        setDocumentResult({ db: activeDb, namespace: selectedNamespace, data, durationMs, request });
+        return;
       }
       await refreshCurrentPage();
-      return data;
-    });
+      showToast(batchModal.action === 'set_ttl' ? 'Document TTL updated' : 'Documents deleted');
+    } catch (error) {
+      return error.message || 'Could not apply the bulk action.';
+    }
   }
 
   function openCreateEntry() {
     setRowDrawer(null);
     setModalReturnRow(null);
-    const availableNamespaces = new Set(activeNamespaces.map(namespaceLabel).filter(Boolean));
-    const namespace = availableNamespaces.has(settings.namespace) ? String(settings.namespace).trim() : '';
+    const namespace = selectedNamespace;
     setEntryModal({
       mode: 'create',
       namespace,
       defaultNamespace: namespace,
-      dataText: pretty({ name: '', value: '' }),
-      editorMode: 'ui',
-      editorError: '',
-      id: '',
-      userId: datastoreQuery.userId || '',
+      dataText: formatStructuredDocument({ name: '', value: '' }, 'yaml'),
+      dataFormat: 'yaml',
+      userId: appliedDocumentQuery.userId || '',
       ttlSeconds: '',
       expiryBehavior: 'archive',
       uniqueFields: '',
       onConflict: '',
-      replace: false,
-      purge: false,
-      maxDocs: '',
       dryRun: false,
       useCustomNamespace: !namespace
     });
   }
 
-  function openEditEntry(row) {
-    setRowDrawer(null);
-    const data = normalizeDocumentForEdit(row);
-    const originalNamespace = namespaceFromRow(row) || settings.namespace;
-    setEntryModal({
-      mode: 'edit',
-      namespace: originalNamespace,
-      originalNamespace,
-      dataText: pretty(data),
-      editorMode: 'ui',
-      editorError: '',
-      id: documentId(row),
-      userId: documentUserId(row),
-      ttlSeconds: '',
-      expiryBehavior: 'archive',
-      uniqueFields: '',
-      onConflict: '',
-      replace: false,
-      purge: false,
-      maxDocs: '1',
-      dryRun: false,
-      useCustomNamespace: false
-    });
-  }
-
-  function openViewEntry(row) {
-    setRowDrawer(null);
-    setModalReturnRow(null);
-    setEntryModal({
-      mode: 'view',
-      namespace: namespaceFromRow(row) || settings.namespace,
-      dataText: pretty(row),
-      editorMode: 'json',
-      editorError: '',
-      id: documentId(row),
-      userId: documentUserId(row),
-      ttlSeconds: '',
-      expiryBehavior: 'archive',
-      uniqueFields: '',
-      onConflict: '',
-      replace: false,
-      purge: false,
-      maxDocs: '',
-      dryRun: false,
-      useCustomNamespace: false
-    });
+  function ensureDocumentNamespace(namespace) {
+    namespacesDbRef.current = activeDb;
+    const add = (items) => items.some((item) => namespaceLabel(item) === namespace)
+      ? items
+      : [...items, { namespace, name: namespace }];
+    setNamespaces(add);
+    setActiveNamespaces(add);
   }
 
   function openDeleteEntry(row = null) {
@@ -752,17 +644,9 @@ export function DbCrudConsole() {
     if (!row) setModalReturnRow(null);
     setEntryModal({
       mode: 'delete',
-      namespace: namespaceFromRow(row) || settings.namespace,
-      dataText: row ? pretty(row) : pretty({}),
-      editorMode: 'json',
-      editorError: '',
+      namespace: namespaceFromRow(row) || selectedNamespace,
       id: row ? documentId(row) : '',
-      userId: row ? documentUserId(row) : '',
       ttlSeconds: '',
-      expiryBehavior: 'archive',
-      uniqueFields: '',
-      onConflict: '',
-      replace: false,
       purge: false,
       maxDocs: '1',
       dryRun: false,
@@ -776,17 +660,20 @@ export function DbCrudConsole() {
 
   async function submitEntryModal() {
     if (!entryModal) return;
-    if (!activeDb) return showToast('Select a DB first', true);
-    const namespace = String(entryModal.namespace || settings.namespace || '').trim();
-    if (!namespace) return showToast('Enter a namespace first', true);
-    if (entryModal.editorError) return showToast(entryModal.editorError, true);
-    const originalNamespace = String(entryModal.originalNamespace || namespace).trim();
-    const movingNamespace = entryModal.mode === 'edit' && namespace !== originalNamespace;
-
+    if (!activeDb) return 'Select a DB first.';
+    const namespace = String(entryModal.namespace || '').trim();
+    if (!namespace) return 'Enter a namespace first.';
     let request;
     if (entryModal.mode === 'create') {
-      const [data, error] = tryParseJson(entryModal.dataText);
-      if (error) return showToast(`Invalid JSON: ${error.message}`, true);
+      let data;
+      try {
+        data = parseStructuredDocument(entryModal.dataText, entryModal.dataFormat);
+      } catch (error) {
+        return error.message;
+      }
+      if (!data || typeof data !== 'object' || (Array.isArray(data) && (!data.length || data.some((item) => !item || typeof item !== 'object' || Array.isArray(item))))) {
+        return 'Insert data must be a JSON object or a non-empty array of objects.';
+      }
       request = {
         db: activeDb,
         operation: 'insert',
@@ -798,30 +685,13 @@ export function DbCrudConsole() {
           expiry_behavior: entryModal.expiryBehavior || undefined,
           unique_fields: splitCsv(entryModal.uniqueFields),
           on_conflict: entryModal.onConflict || undefined,
-          dry_run: entryModal.dryRun || undefined
-        })
-      };
-    } else if (entryModal.mode === 'edit') {
-      const [data, error] = tryParseJson(entryModal.dataText);
-      if (error) return showToast(`Invalid JSON: ${error.message}`, true);
-      if (!data || typeof data !== 'object' || Array.isArray(data)) return showToast('Update data must be a JSON object', true);
-      if (!data._id && entryModal.id) data._id = entryModal.id;
-      if (!data._id) return showToast('Update data must include _id', true);
-      request = {
-        db: activeDb,
-        operation: 'update',
-        namespace: originalNamespace,
-        payload: cleanPayload({
-          _user_id: userFormValue(entryModal.userId),
-          data,
-          replace: entryModal.replace || undefined,
-          max_docs: parseOptionalInt(entryModal.maxDocs),
+          commit: true,
           dry_run: entryModal.dryRun || undefined
         })
       };
     } else if (entryModal.mode === 'delete') {
       const id = String(entryModal.id || '').trim();
-      if (!id) return showToast('Delete requires an id', true);
+      if (!id) return 'Delete requires a document ID.';
       request = {
         db: activeDb,
         operation: 'delete',
@@ -838,63 +708,42 @@ export function DbCrudConsole() {
       return;
     }
 
-    await runStatusCall(async () => {
+    try {
       const { data, durationMs } = await timedGateway(request);
       if (entryModal.dryRun) {
-        let dryRunData = data;
-        if (movingNamespace) {
-          const move = await gateway({
-            db: activeDb,
-            operation: 'change_namespace',
-            payload: { from_namespace: originalNamespace, to_namespace: namespace, ids: [entryModal.id], max_docs: 1, dry_run: true }
-          });
-          dryRunData = { status: 'success', data: { update: data, change_namespace: move } };
-        }
         closeDocumentModal(true);
-        setResponse(dryRunData);
-        setResponseDurationMs(durationMs);
-        setLastOperation(request.operation);
-        return dryRunData;
+        setDocumentResult({ db: activeDb, namespace: selectedNamespace, data, durationMs, request });
+        return;
       }
-      if (movingNamespace) {
-        await gateway({
-          db: activeDb,
-          operation: 'change_namespace',
-          payload: { from_namespace: originalNamespace, to_namespace: namespace, ids: [entryModal.id], max_docs: 1 }
-        });
-      }
-      closeDocumentModal(entryModal.mode !== 'delete' && !movingNamespace);
-      if (entryModal.mode === 'create' || movingNamespace) {
-        const addNamespace = (items) => items.some((item) => namespaceLabel(item) === namespace)
-          ? items
-          : [...items, { namespace, name: namespace }];
-        setNamespaces(addNamespace);
-        setActiveNamespaces(addNamespace);
-      }
+      closeDocumentModal(false);
+      if (entryModal.mode === 'create') ensureDocumentNamespace(namespace);
       const nextPage = entryModal.mode === 'create' ? 1 : documentPage;
-      if (movingNamespace) await openNamespace(namespace);
-      else await loadNamespacePage(namespace, nextPage, documentPageSize, { collapseRequest: true });
-      return data;
-    });
+      if (namespace !== selectedNamespace) {
+        await openNamespace(namespace);
+      } else {
+        await loadNamespacePage(namespace, nextPage, documentPageSize);
+      }
+      showToast(entryModal.mode === 'create' ? 'Entry added' : 'Entry deleted');
+    } catch (error) {
+      return error.message || 'Could not save the change.';
+    }
   }
 
   function formatRequest() {
     try {
-      setRequestText(formatJsonText(requestText));
+      setRequestText(formatStructuredDocument(parseStructuredDocument(requestText, requestFormat), requestFormat));
     } catch (error) {
-      showToast(`Invalid JSON: ${error.message}`, true);
+      showToast(error.message, true);
     }
   }
 
-  async function copyRequest() {
-    await navigator.clipboard.writeText(requestText);
-    showToast('Request copied');
-  }
-
   async function copyCurrentCurl() {
-    const [request, error] = tryParseJson(requestText);
-    if (error) return showToast(`Invalid JSON: ${error.message}`, true);
-    request.db = activeDb;
+    let request;
+    try {
+      request = readGatewayRequest();
+    } catch (error) {
+      return showToast(error.message, true);
+    }
     const command = `curl -X POST '${settings.serverUrl}${settings.basePath}/gateway' -H 'content-type: application/json'${settings.accessKey ? ` -H 'x-access-key: ${settings.accessKey}'` : ''} --data '${JSON.stringify(request).replaceAll("'", "'\\''")}'`;
     await navigator.clipboard.writeText(command);
     showToast('cURL copied');
@@ -925,8 +774,7 @@ export function DbCrudConsole() {
   function useHistoryRequest(item) {
     const request = { ...(item.request || {}) };
     request.db = activeDb;
-    setRequestText(pretty(request));
-    setOperation(operations.includes(request.operation) ? request.operation : 'custom');
+    setRequestText(formatStructuredDocument(request, requestFormat));
     if (isConcreteNamespace(request.namespace)) updateSetting('namespace', request.namespace);
     setRequestOpen(true);
     setHistoryOpen(false);
@@ -938,78 +786,127 @@ export function DbCrudConsole() {
   }
 
   function sortDocuments(key) {
-    if (!settings.namespace || !key) return;
+    if (!selectedNamespace || !key) return;
     const [currentKey, currentDir = 'asc'] = String(documentSort || '').trim().split(/\s+/);
     const nextDir = currentKey === key && currentDir.toLowerCase() === 'asc' ? 'desc' : 'asc';
-    void loadNamespacePage(settings.namespace, 1, documentPageSize, { collapseRequest: true, sort: `${key} ${nextDir}` });
+    void loadNamespacePage(selectedNamespace, 1, documentPageSize, { query: { sort: `${key} ${nextDir}` } });
   }
 
   async function runDocumentLifecycleOperation(operation, payload, namespace) {
-    if (!activeDb) return null;
-    return runStatusCall(async () => gateway(cleanPayload({
+    if (!activeDb) throw new Error('Select a DB first.');
+    return gateway(cleanPayload({
       db: activeDb,
       operation,
       namespace: namespace || undefined,
       payload
-    })));
+    }));
+  }
+
+  async function refreshDrawerDocument(row, namespace, fallback) {
+    const id = documentId(row);
+    const page = namespace === selectedNamespace ? await loadNamespacePage(namespace) : await openNamespace(namespace);
+    let item = bestRows(page).find((candidate) => documentId(candidate) === id);
+    if (!item) {
+      // The document may no longer match the active filter or be on this page.
+      try {
+        const data = await gateway({
+          db: activeDb,
+          operation: 'query',
+          namespace,
+          payload: { filter: { _id: id }, limit: 1, include_metadata: true, cache: false, force_db: true }
+        });
+        item = bestRows(data)[0];
+      } catch (error) {
+        showToast(`Saved, but could not refresh document details: ${error.message}`, true);
+      }
+    }
+    setRowDrawer((current) => current === row ? { ...(item || fallback), _namespace: namespace } : current);
+  }
+
+  async function saveDrawerDocument(row, draft) {
+    const id = documentId(row);
+    const source = namespaceFromRow(row) || selectedNamespace;
+    const destination = draft.namespace.trim();
+    if (!activeDb || !id || !source) throw new Error('A database, namespace, and document ID are required.');
+    if (!destination || destination === '*') throw new Error('Enter a single destination namespace.');
+    const body = parseStructuredDocument(draft.text, draft.format);
+    if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('Document data must be an object.');
+    if (Object.hasOwn(body, '_id') && body._id !== id) throw new Error('The document ID cannot be changed.');
+    if (Object.hasOwn(body, '_created_at') || Object.hasOwn(body, '_modified_at')) {
+      throw new Error('System timestamps are read-only. They are shown in Metadata.');
+    }
+    const request = {
+      db: activeDb,
+      namespace: source,
+      operation: 'update',
+      payload: cleanPayload({
+        data: { ...body, _id: id },
+        _user_id: userFormValue(draft.userId),
+        replace: draft.replace || undefined,
+        max_docs: parseOptionalInt(draft.maxDocs),
+        dry_run: draft.dryRun || undefined,
+        commit: true
+      })
+    };
+    const { data, durationMs } = await timedGateway(request);
+    if (!data.data?.matched_count && !data.data?.updated_count) {
+      if (draft.dryRun) return { preview: data, durationMs };
+      throw new Error('No document matched this update.');
+    }
+    let move;
+    let warning;
+    let namespace = source;
+    if (destination !== source) {
+      try {
+        move = await gateway({
+          db: activeDb,
+          operation: 'change_namespace',
+          payload: cleanPayload({ from_namespace: source, to_namespace: destination, ids: [id], max_docs: 1, dry_run: draft.dryRun || undefined, commit: true })
+        });
+        if (!draft.dryRun) {
+          if (!move.data?.moved_count) throw new Error('The document was not found in its original namespace.');
+          namespace = destination;
+          ensureDocumentNamespace(namespace);
+        }
+      } catch (error) {
+        if (draft.dryRun) throw error;
+        warning = `The document was saved, but the namespace move failed: ${error.message}`;
+      }
+    }
+    if (draft.dryRun) {
+      return { preview: move ? { status: 'success', data: { update: data.data, change_namespace: move.data } } : data, durationMs };
+    }
+    const updated = bestRows(data)[0];
+    const fallback = updated
+      ? { _created_at: row._created_at, _modified_at: row._modified_at, _metadata: row._metadata, _user_id: draft.userId, ...updated }
+      : row;
+    await refreshDrawerDocument(row, namespace, fallback);
+    if (!warning) showToast(namespace === source ? 'Document updated' : 'Document updated and moved');
+    return { warning };
   }
 
   async function updateDocumentMetadata(row, metadata) {
-    if (!activeDb) return null;
     const id = documentId(row);
-    if (!id) return showToast('Metadata updates require a document id', true);
-    const namespace = namespaceFromRow(row) || settings.namespace;
-    if (!namespace) return showToast('Metadata updates require a namespace', true);
+    const namespace = namespaceFromRow(row) || selectedNamespace;
+    if (!activeDb || !id || !namespace) throw new Error('A database, namespace, and document ID are required.');
     const request = {
       db: activeDb,
       operation: 'update',
       namespace,
-      payload: { data: { _id: id }, metadata }
+      payload: { data: { _id: id }, metadata, commit: true }
     };
-    const data = await runStatusCall(async () => {
-      const { data: responseData, durationMs } = await timedGateway(request);
-      setResponse(responseData);
-      setResponseDurationMs(durationMs);
-      setLastOperation('update');
-      rememberRequest(request);
-      return responseData;
-    });
-    if (data) {
-      setRowDrawer((current) => current && documentId(current) === id
-        ? { ...current, _metadata: metadata }
-        : current);
-      showToast('Document metadata updated');
-      await loadNamespacePage(namespace, documentPage, documentPageSize, { collapseRequest: true });
-    }
-    return data;
+    const data = await gateway(request);
+    if (!data.data?.updated_count) throw new Error('The document was not found.');
+    rememberRequest(request);
+    await refreshDrawerDocument(row, namespace, { ...row, _metadata: metadata });
+    showToast('Document metadata updated');
   }
 
-  function openRowDrawer(row) {
+  function openRowDrawer(row, editing = false) {
+    if (editing && !documentId(row)) return;
     setModalReturnRow(null);
+    setDrawerStartsEditing(editing);
     setRowDrawer(row);
-  }
-
-  function openDocumentLifecycle(row) {
-    if (!row || !documentId(row)) return showToast('Document lifecycle requires an id', true);
-    setModalReturnRow(row);
-    setRowDrawer(null);
-    setLifecycleModal(row);
-  }
-
-  function openDocumentTtl(row) {
-    const id = documentId(row);
-    if (!row || !id) return showToast('Document TTL requires an id', true);
-    setModalReturnRow(row);
-    setRowDrawer(null);
-    setLifecycleModal(null);
-    setBatchModal({
-      action: 'set_ttl',
-      ids: [id],
-      namespace: namespaceFromRow(row) || settings.namespace,
-      ttlSeconds: '3600',
-      expiryBehavior: String(row?._expiry_behavior || row?.data?._expiry_behavior || 'archive'),
-      dryRun: false
-    });
   }
 
   function navigateToDb(db) {
@@ -1035,6 +932,7 @@ export function DbCrudConsole() {
         setDbSearch={setDbSearch}
         inventoryMeta={dbInventoryMeta}
         refreshing={dbInventoryRefreshing}
+        inventoryError={dbInventoryError}
         openCreateModal={() => setCreateModalOpen(true)}
         createModalOpen={createModalOpen}
         createDb={createDb}
@@ -1051,13 +949,14 @@ export function DbCrudConsole() {
 
       {route.tab === 'overview' ? (
         <DbOverviewPanel
+          key={statsScope}
           db={activeDb}
           dbInfo={activeDbInfo}
-          namespaces={activeNamespaces}
-          stats={dbStats}
-          dataCount={dataCount}
+          namespaces={namespacesDbRef.current === activeDb ? activeNamespaces : null}
+          stats={currentSummary?.stats}
+          dataCount={currentSummary?.dataCount}
           onOpen={selectDbTab}
-          onRefresh={() => Promise.all([listNamespaces(), loadDbStats()])}
+          onRefresh={() => Promise.all([listNamespaces(activeDb), loadDbStats()])}
         />
       ) : null}
 
@@ -1069,44 +968,28 @@ export function DbCrudConsole() {
         />
       ) : null}
 
-      {route.tab === 'crud' ? (
-        <DatastoreSubnav
-          view={datastoreView}
-          onView={changeDatastoreView}
-          namespaces={activeNamespaces}
-          selected={settings.namespace}
-          onSelect={openNamespace}
-          namespaceCount={activeNamespaces.length}
-          onRefresh={async () => {
-            await listNamespaces();
-            await refreshCurrentPage();
-          }}
-          onAdd={openCreateEntry}
-          onDelete={() => openDeleteEntry()}
-        />
-      ) : null}
-
       {route.tab === 'stats' ? (
         <DbStatsPanel
-          db={activeDb}
+          key={statsScope}
           dbInfo={activeDbInfo}
-          namespaces={activeNamespaces}
-          stats={dbStats}
-          dataCount={dataCount}
-          rollups={dbStatsRollups}
-          onRefresh={loadDbStats}
+          namespaces={namespacesDbRef.current === activeDb ? activeNamespaces : []}
+          stats={currentSummary?.stats}
+          dataCount={currentSummary?.dataCount}
+          rollups={currentSummary?.rollups ?? []}
+          onRefresh={() => loadDbStats(true)}
           onSnapshot={snapshotDbStats}
         />
       ) : null}
-      {route.tab === 'metrics' ? <MetricsEventsPanel embedded db={activeDb} /> : null}
-      {route.tab === 'identity' ? <IdentityPanel db={activeDb} gateway={gateway} runStatusCall={runStatusCall} showToast={showToast} /> : null}
-      {route.tab === 'files' ? <FileCatalogPanel db={activeDb} gateway={gateway} runStatusCall={runStatusCall} showToast={showToast} /> : null}
-      {route.tab === 'sqlite' ? <SQLiteDbPanel db={activeDb} gateway={gateway} runStatusCall={runStatusCall} showToast={showToast} /> : null}
+      {route.tab === 'metrics' ? <MetricsEventsPanel key={activeDb} db={activeDb} /> : null}
+      {route.tab === 'identity' ? <IdentityPanel key={activeDb} db={activeDb} gateway={gateway} runStatusCall={runStatusCall} showToast={showToast} /> : null}
+      {route.tab === 'files' ? <FileCatalogPanel key={activeDb} db={activeDb} gateway={gateway} runStatusCall={runStatusCall} showToast={showToast} /> : null}
+      {route.tab === 'sqlite' ? <SQLiteDbPanel key={activeDb} db={activeDb} gateway={gateway} runStatusCall={runStatusCall} showToast={showToast} /> : null}
       {route.tab === 'admin' ? (
         <DbAdminPanel
+          key={activeDb}
           db={activeDb}
           namespaces={namespaces}
-          onRefreshNamespaces={() => listNamespaces()}
+          onRefreshNamespaces={() => listNamespaces(activeDb)}
           onDeleted={(deletedDb) => {
             const nextDbs = dbs.filter((item) => dbLabel(item) !== deletedDb);
             const cached = saveDbInventoryCache(connectionStorageKey, nextDbs);
@@ -1114,7 +997,7 @@ export function DbCrudConsole() {
             setDbInventoryMeta(cached);
             setNamespaces([]);
             setActiveNamespaces([]);
-            setNamespaceTabs([]);
+            setDocumentResult(null);
             updateSetting('db', '');
             updateSetting('namespace', '');
             window.location.hash = '#crud/home';
@@ -1122,190 +1005,115 @@ export function DbCrudConsole() {
         />
       ) : null}
       {route.tab === 'query' ? (
-        <section className="space-y-4">
-          <QueryConsole
-            activeDb={activeDb}
-            operation={operation}
-            requestText={requestText}
-            response={response}
-            responseDurationMs={responseDurationMs}
-            requestOpen={requestOpen}
-            presetOpen={false}
-            historyOpen={historyOpen}
-            requestHistory={requestHistory}
-            onToggleRequest={() => setRequestOpen((v) => !v)}
-            onTogglePreset={() => {}}
-            onToggleHistory={() => setHistoryOpen((v) => !v)}
-            onOperation={applyPreset}
-            onRequestText={setRequestText}
-            onFormat={formatRequest}
-            onCopyRequest={copyRequest}
-            onCopyCurl={copyCurrentCurl}
-            onRun={runRequest}
-            onUseHistory={useHistoryRequest}
-            onClearHistory={clearHistory}
-            title="Global Query"
-            description="Run raw database-scoped gateway requests. No preset is applied here."
-            showPreset={false}
-            showNamespace={false}
-            showResponse
-          />
-        </section>
+        <QueryConsole
+          requestText={requestText}
+          requestFormat={requestFormat}
+          response={response}
+          responseDurationMs={responseDurationMs}
+          requestOpen={requestOpen}
+          historyOpen={historyOpen}
+          requestHistory={requestHistory}
+          onToggleRequest={() => setRequestOpen((v) => !v)}
+          onToggleHistory={() => setHistoryOpen((v) => !v)}
+          onRequestChange={(text, format) => {
+            setRequestText(text);
+            setRequestFormat(format);
+          }}
+          onFormat={formatRequest}
+          onCopyCurl={copyCurrentCurl}
+          onRun={runRequest}
+          onUseHistory={useHistoryRequest}
+          onClearHistory={clearHistory}
+        />
       ) : null}
 
-      {route.tab !== 'crud' ? null : (
-        <section className="space-y-4">
-          {datastoreView === 'namespaces' ? (
-            <NamespacesPanel namespaces={activeNamespaces} selected={settings.namespace} onSelect={openNamespace} />
-          ) : null}
-
-          {datastoreView === 'home' ? (
-            <DataBrowserFrame
-              label="Namespaces"
-              items={activeNamespaces.map((item) => ({
-                id: namespaceLabel(item),
-                label: namespaceLabel(item),
-                count: item.live_count ?? item.count ?? item.document_count ?? 0,
-                icon: '◇'
-              })).filter((item) => item.id)}
-              selected={settings.namespace}
-              onSelect={openNamespace}
-              searchPlaceholder="Filter namespaces..."
-              emptyMessage="No namespaces yet. Add an entry to create one."
-            >
-              <div className="data-browser-stack min-w-0">
-                {!namespaceTabs.length ? (
-                  <section className="p-8 text-center">
-                    <h3 className="text-sm font-semibold text-slate-950">{activeNamespaces.length ? 'Select A Namespace' : 'Create Your First Entry'}</h3>
-                    <p className="mt-1 text-sm text-slate-500">
-                      {activeNamespaces.length
-                        ? 'Choose a namespace from the selector above to load its latest documents.'
-                        : 'Add a document and enter its namespace to initialize this datastore.'}
-                    </p>
-                    <button type="button" onClick={openCreateEntry} className="btn-primary mt-4">Add Entry</button>
-                  </section>
-                ) : lastOperation === 'query' ? (
-                  <DocumentsPanel
-                    rows={responseRows}
-                    response={response}
-                    durationMs={responseDurationMs}
-                    sort={documentSort}
-                    namespace={settings.namespace}
-                    requestText={requestText}
-                    page={documentPage}
-                    pageSize={documentPageSize}
-                    selectedIds={selectedIds}
-                    onSelectedIds={setSelectedIds}
-                    onPage={(page) => loadNamespacePage(settings.namespace, page, documentPageSize, { collapseRequest: true })}
-                    onPageSize={(pageSize) => loadNamespacePage(settings.namespace, 1, pageSize, { collapseRequest: true })}
-                    onSort={sortDocuments}
-                    onRefresh={() => refreshCurrentPage()}
-                    onReset={resetDocumentView}
-                    onView={openRowDrawer}
-                    onBatch={(action) => openBatchAction(action)}
-                    preferences={documentTablePreferences}
-                    onSavePreferences={saveDocumentTablePreferences}
-                  />
-                ) : (
-                  <ResponsePanel data={response} durationMs={responseDurationMs} />
-                )}
+      {route.tab === 'crud' ? (
+        <DataBrowserFrame
+          key={activeDb}
+          label="DocumentDB"
+          showItemCount={false}
+          items={activeNamespaces.map((item) => ({
+            id: namespaceLabel(item),
+            label: namespaceLabel(item),
+            count: item.live_count ?? item.count ?? item.document_count ?? 0,
+            icon: '◇'
+          })).filter((item) => item.id)}
+          selected={selectedNamespace}
+          onSelect={openNamespace}
+          searchPlaceholder="Filter namespaces..."
+          emptyMessage="No namespaces yet. Add an entry to create one."
+        >
+          <section aria-label="DocumentDB workspace" className={`data-browser-stack min-w-0 ${datastoreView === 'query' ? 'workspace-query-open' : ''}`}>
+            <div className="shrink-0">
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-panel-line bg-slate-50 px-4 py-2">
+                <h4 className="min-w-0 break-all font-mono text-xs font-bold text-slate-900">{selectedNamespace || 'Documents'}</h4>
+                <div className="flex flex-wrap gap-2">
+                  <button ref={datastoreQueryButton} type="button" onClick={() => toggleDatastorePanel('query')} aria-expanded={datastoreView === 'query'} aria-controls={datastoreView === 'query' ? datastoreQueryId : undefined} disabled={!selectedNamespace} className={datastoreView === 'query' ? 'btn-primary' : 'btn-secondary'}>Query</button>
+                  <button type="button" onClick={() => toggleDatastorePanel('namespaces')} aria-expanded={datastoreView === 'namespaces'} className={datastoreView === 'namespaces' ? 'btn-primary' : 'btn-secondary'}>Namespace Stats</button>
+                  <button type="button" onClick={() => toggleDatastorePanel('fts')} aria-expanded={datastoreView === 'fts'} className={datastoreView === 'fts' ? 'btn-primary' : 'btn-secondary'}>FTS5 Index</button>
+                  {selectedNamespace ? <button type="button" onClick={() => openDeleteEntry()} className="btn-secondary">Delete by ID</button> : null}
+                  <WorkspaceActions addLabel="Add Entry" refreshLabel="Refresh Namespaces" onAdd={openCreateEntry} onRefresh={refreshDatastore} />
+                </div>
               </div>
-            </DataBrowserFrame>
-          ) : null}
 
-          {datastoreView === 'query' ? (
-            <>
-              <DatastoreQueryWizard
-                namespace={settings.namespace}
-                namespaces={activeNamespaces}
-                form={datastoreQuery}
-                open={datastoreWizardOpen}
-                onToggle={() => setDatastoreWizardOpen((value) => !value)}
-                onNamespace={selectQueryNamespace}
-                onChange={updateDatastoreQuery}
-                onApply={applyDatastoreQueryToRequest}
-                onRun={runDatastoreQuery}
+              {datastoreView === 'query' && selectedNamespace ? (
+                <WorkspaceQuery
+                  id={datastoreQueryId}
+                  title="Document Query"
+                  request={datastorePreview.request}
+                  error={datastorePreview.error}
+                  onClose={() => { setDatastoreView('home'); datastoreQueryButton.current?.focus(); }}
+                  onRun={runDatastoreQuery}
+                  onReset={() => setDatastoreQuery({ ...DEFAULT_DOCUMENT_QUERY, sort: documentTablePreferences.defaultSort, perPage: String(documentPageSize) })}
+                  showToast={showToast}
+                >
+                  <DatastoreQueryFields form={datastoreQuery} onChange={updateDatastoreQuery} />
+                </WorkspaceQuery>
+              ) : null}
+
+            </div>
+
+            {datastoreView === 'namespaces' ? (
+              <NamespacesPanel namespaces={activeNamespaces} selected={selectedNamespace} onSelect={openNamespace} />
+            ) : datastoreView === 'fts' ? (
+              <FtsIndexPanel db={activeDb} gateway={gateway} runStatusCall={runStatusCall} showToast={showToast} />
+            ) : activeDocumentResult?.request.operation && activeDocumentResult.request.operation !== 'query' ? (
+              <ResponsePanel data={activeDocumentResult.data} durationMs={activeDocumentResult.durationMs} />
+            ) : selectedNamespace ? (
+              <DocumentsPanel
+                rows={bestRows(activeDocumentResult?.data)}
+                response={activeDocumentResult?.data}
+                durationMs={activeDocumentResult?.durationMs}
+                sort={documentSort}
+                namespace={selectedNamespace}
+                requestText={activeDocumentResult ? pretty(activeDocumentResult.request) : ''}
+                page={documentPage}
+                pageSize={documentPageSize}
+                selectedIds={selectedIds}
+                onSelectedIds={setSelectedIds}
+                onPage={(page) => loadNamespacePage(selectedNamespace, page)}
+                onPageSize={(pageSize) => loadNamespacePage(selectedNamespace, 1, pageSize)}
+                onSort={sortDocuments}
+                onReset={resetDocumentView}
+                onView={openRowDrawer}
+                onEdit={(row) => openRowDrawer(row, true)}
+                onBatch={openBatchAction}
+                preferences={documentTablePreferences}
+                onSavePreferences={saveDocumentTablePreferences}
               />
-
-              <QueryConsole
-                activeDb={activeDb}
-                namespace={settings.namespace}
-                operation={operation}
-                requestText={requestText}
-                response={response}
-                responseDurationMs={responseDurationMs}
-                requestOpen={requestOpen}
-                presetOpen={presetOpen}
-                historyOpen={historyOpen}
-                requestHistory={requestHistory}
-                onToggleRequest={() => setRequestOpen((v) => !v)}
-                onTogglePreset={() => setPresetOpen((v) => !v)}
-                onToggleHistory={() => setHistoryOpen((v) => !v)}
-                onOperation={applyPreset}
-                onRequestText={setRequestText}
-                onFormat={formatRequest}
-                onCopyRequest={copyRequest}
-                onCopyCurl={copyCurrentCurl}
-                onRun={runRequest}
-                onUseHistory={useHistoryRequest}
-                onClearHistory={clearHistory}
-                title="Raw Request"
-                description="Inspect, edit, and send the exact gateway request generated by the wizard or presets."
-                showPreset
-                showNamespace
-                showResponse={false}
-              />
-
-              <div className="space-y-4">
-                {lastOperation === 'query' ? (
-                  <DocumentsPanel
-                    rows={responseRows}
-                    response={response}
-                    durationMs={responseDurationMs}
-                    sort={documentSort}
-                    namespace={settings.namespace}
-                    requestText={requestText}
-                    page={documentPage}
-                    pageSize={documentPageSize}
-                    selectedIds={selectedIds}
-                    onSelectedIds={setSelectedIds}
-                    onPage={(page) => loadNamespacePage(settings.namespace, page, documentPageSize, { collapseRequest: true })}
-                    onPageSize={(pageSize) => loadNamespacePage(settings.namespace, 1, pageSize, { collapseRequest: true })}
-                    onSort={sortDocuments}
-                    onRefresh={() => refreshCurrentPage()}
-                    onReset={resetDocumentView}
-                    onView={openRowDrawer}
-                    onBatch={(action) => openBatchAction(action)}
-                    preferences={documentTablePreferences}
-                    onSavePreferences={saveDocumentTablePreferences}
-                  />
-                ) : (
-                  <ResponsePanel data={response} durationMs={responseDurationMs} />
-                )}
-              </div>
-            </>
-          ) : null}
-
-          {datastoreView === 'fts' ? (
-            <FtsIndexPanel db={activeDb} gateway={gateway} runStatusCall={runStatusCall} showToast={showToast} />
-          ) : null}
-        </section>
-      )}
-
-      {lifecycleModal ? (
-        <DocumentLifecycleModal
-          row={lifecycleModal}
-          namespaceFallback={settings.namespace}
-          onClose={() => closeLifecycleModal()}
-          onSetTtl={() => openDocumentTtl(lifecycleModal)}
-          onLifecycleOperation={runDocumentLifecycleOperation}
-        />
+            ) : (
+              <section className="p-8 text-center">
+                <h3 className="text-sm font-semibold text-slate-950">{activeNamespaces.length ? 'Select a Namespace' : 'No Namespaces Yet'}</h3>
+                <p className="mt-1 text-sm text-muted">{activeNamespaces.length ? 'Choose a namespace from the left to browse its documents.' : 'Use Add Entry to create your first document and namespace.'}</p>
+              </section>
+            )}
+          </section>
+        </DataBrowserFrame>
       ) : null}
 
       {entryModal ? (
         <EntryModal
           modal={entryModal}
-          namespaces={activeNamespaces}
           onChange={updateEntryModal}
           onClose={() => closeDocumentModal()}
           onSubmit={submitEntryModal}
@@ -1322,38 +1130,26 @@ export function DbCrudConsole() {
       ) : null}
 
       {rowDrawer ? (
-        <RowDrawer
-          row={rowDrawer}
-          namespaceFallback={settings.namespace}
+        <DocumentDrawer
+          key={documentId(rowDrawer)}
+          document={documentDrawerInfo(rowDrawer, selectedNamespace)}
+          namespaces={activeNamespaces.map(namespaceLabel)}
+          startsEditing={drawerStartsEditing}
           onClose={() => {
             setRowDrawer(null);
             setModalReturnRow(null);
           }}
-          onEdit={() => {
-            const row = rowDrawer;
-            setModalReturnRow(row);
-            setRowDrawer(null);
-            openEditEntry(row);
-          }}
+          onSave={(draft) => saveDrawerDocument(rowDrawer, draft)}
           onDelete={() => {
-            const row = rowDrawer;
-            setModalReturnRow(row);
-            setRowDrawer(null);
-            openDeleteEntry(row);
+            setModalReturnRow(rowDrawer);
+            openDeleteEntry(rowDrawer);
           }}
           onCopyId={async () => {
             await navigator.clipboard.writeText(documentId(rowDrawer));
             showToast('Document id copied');
           }}
-          onCopyJson={async () => {
-            await navigator.clipboard.writeText(pretty(normalizeDocumentContentForDisplay(rowDrawer)));
-            showToast('Document JSON copied');
-          }}
-          onSetTtl={() => {
-            openDocumentTtl(rowDrawer);
-          }}
-          onLifecycle={() => openDocumentLifecycle(rowDrawer)}
-          onUpdateMetadata={(metadata) => updateDocumentMetadata(rowDrawer, metadata)}
+          onLifecycleOperation={runDocumentLifecycleOperation}
+          onSaveMetadata={(metadata) => updateDocumentMetadata(rowDrawer, metadata)}
         />
       ) : null}
     </section>
@@ -1395,152 +1191,165 @@ function connectionHost(origin) {
   }
 }
 
-function DbHome({ connectionName, folderPath = '', dbs, newDb, setNewDb, dbSearch, setDbSearch, inventoryMeta, refreshing, openCreateModal, createModalOpen, createDb, closeCreateModal, refreshDbs, selectDb }) {
+const inventoryColumns = 'grid-cols-[minmax(0,1fr)_auto] xl:grid-cols-[minmax(0,1fr)_6rem_6rem_6rem_3.5rem]';
+
+function DbHome({ connectionName, folderPath = '', dbs, newDb, setNewDb, dbSearch, setDbSearch, inventoryMeta, refreshing, inventoryError, openCreateModal, createModalOpen, createDb, closeCreateModal, refreshDbs, selectDb }) {
   const [filter, setFilter] = useState('all');
   const [page, setPage] = useState(1);
-  const [pageSize, setPageSize] = useState(50);
+  const [pageSize, setPageSize] = useState(25);
+  const searchRef = useRef(null);
   const term = dbSearch.trim().toLowerCase();
-  const filtered = useMemo(() => {
-    return dbs.filter((db) => {
-      if (!dbMatchesFilter(db, filter)) return false;
-      if (!term) return true;
-      return dbLabel(db).toLowerCase().includes(term);
-    });
-  }, [dbs, filter, term]);
-  const folderView = useMemo(() => buildDbFolderView(filtered, folderPath), [filtered, folderPath]);
-  const directoryTree = useMemo(() => buildDbDirectoryTree(dbs.filter((db) => dbMatchesFilter(db, filter))), [dbs, filter]);
-  const visibleDbs = term ? filtered : folderView.dbs;
+  const eligibleDbs = useMemo(() => dbs.filter((db) => dbMatchesFilter(db, filter)), [dbs, filter]);
+  const { folders, dbs: folderDbs } = useMemo(() => buildDbFolderView(eligibleDbs, folderPath), [eligibleDbs, folderPath]);
+  const directoryTree = useMemo(() => buildDbDirectoryTree(dbs), [dbs]);
+  const visibleDbs = useMemo(() => term ? searchDbInventory(eligibleDbs, term) : folderDbs, [eligibleDbs, folderDbs, term]);
   const totalPages = Math.max(1, Math.ceil(visibleDbs.length / pageSize));
   const safePage = Math.min(page, totalPages);
   const pageItems = visibleDbs.slice((safePage - 1) * pageSize, safePage * pageSize);
-  const loadedCount = dbs.filter((db) => isLoadedDb(db)).length;
-  const localCount = dbs.filter((db) => truthy(db.on_local)).length;
-  const s3Count = dbs.filter((db) => truthy(db.on_s3)).length;
+
+  useEffect(() => setPage(1), [folderPath]);
+
+  useEffect(() => {
+    function focusSearch(event) {
+      if (event.key !== '/' || event.ctrlKey || event.metaKey || event.altKey || event.defaultPrevented
+          || createModalOpen || event.target.closest?.('input, textarea, select, [contenteditable]')) return;
+      event.preventDefault();
+      searchRef.current?.focus();
+    }
+    window.addEventListener('keydown', focusSearch);
+    return () => window.removeEventListener('keydown', focusSearch);
+  }, [createModalOpen]);
 
   function updateSearch(value) {
     setDbSearch(value);
     setPage(1);
   }
 
-  function updateFilter(value) {
-    setFilter(value);
-    setPage(1);
-  }
-
-  function openFolder(path) {
-    setPage(1);
-    const normalized = String(path || '').replace(/^\/+|\/+$/g, '');
-    window.location.hash = normalized ? `#crud/home/${encodeDbForHash(normalized)}` : '#crud/home';
-  }
-
   function browseFolder(path) {
-    setDbSearch('');
-    openFolder(path);
+    updateSearch('');
+    const folder = inventoryFolderParts(path).join('/');
+    window.location.hash = folder ? `#crud/home/${encodeDbForHash(folder)}` : '#crud/home';
   }
 
   return (
-    <section>
-      <section className="overflow-hidden rounded-md border border-slate-300 bg-white">
-        <div className="flex flex-col gap-5 border-b border-slate-300 px-5 py-5 lg:flex-row lg:items-start lg:justify-between lg:px-6">
-          <div>
-            <h2 className="text-xl font-bold tracking-tight text-slate-950">Database Inventory</h2>
-            <p className="mt-1 text-sm text-slate-600">Browse the host inventory like a filesystem. UUID names are grouped automatically by two hex-prefix levels.</p>
-          </div>
-          <div className="flex flex-wrap items-center gap-x-4 gap-y-3 lg:justify-end">
-            <div className="flex items-center divide-x divide-slate-300 text-sm text-slate-600">
-              <span className="pr-4">Loaded <strong className="font-mono text-slate-950">{loadedCount}</strong></span>
-              <span className="px-4">Local <strong className="font-mono text-slate-950">{localCount}</strong></span>
-              <span className="px-4">S3 <strong className="font-mono text-slate-950">{s3Count}</strong></span>
-              <span className="pl-4">Total <strong className="font-mono text-slate-950">{dbs.length}</strong></span>
-            </div>
-            <div className="flex gap-2">
-              <button onClick={openCreateModal} className="btn-primary">Create New DB</button>
-              <button onClick={refreshDbs} className="btn-secondary">{refreshing ? 'Refreshing...' : 'Refresh'}</button>
-            </div>
-          </div>
+    <section className="space-y-3" aria-labelledby="database-inventory-heading">
+      <header className="flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <p className="text-xs font-medium text-slate-500">Connection <strong className="ml-1 text-slate-700">{connectionName || 'Current host'}</strong></p>
+          <h2 id="database-inventory-heading" className="mt-1 text-xl font-bold text-slate-900">Database Inventory</h2>
+          <p className="mt-1 text-sm text-slate-600">Browse by folder or search across all databases.</p>
         </div>
-
-        <div className="border-b border-slate-300 px-5 py-4 lg:px-6">
-          <div className="grid gap-3 xl:grid-cols-[minmax(0,1fr)_auto] xl:items-end">
-            <Field label="Search all DB paths" value={dbSearch} onChange={updateSearch} placeholder="tenant, projects/db0.main, prod" />
-            <div className="flex flex-wrap gap-2" aria-label="Database filters">
-              {['all', 'loaded', 'not_loaded', 'local', 's3'].map((item) => (
-                <button key={item} type="button" onClick={() => updateFilter(item)} className={`btn-secondary min-h-11 ${filter === item ? '!border-slate-950 !bg-slate-950 !text-white' : ''}`}>{dbFilterLabel(item)}</button>
-              ))}
-            </div>
-          </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="mr-1 font-mono text-xs text-slate-600">{formatNumber(dbs.length)} databases</span>
+          <button type="button" onClick={refreshDbs} disabled={refreshing} className="btn-secondary">{refreshing ? 'Refreshing…' : 'Refresh'}</button>
+          <button type="button" onClick={openCreateModal} className="btn-primary">Create New DB</button>
         </div>
+      </header>
 
-          <div className="grid min-h-[520px] lg:grid-cols-[280px_minmax(0,1fr)]">
-            <aside className="border-b border-slate-300 bg-slate-50 lg:border-b-0 lg:border-r">
-              <div className="flex items-center justify-between border-b border-slate-300 px-4 py-3">
-                <div>
-                  <h3 className="text-xs font-bold uppercase tracking-[0.16em] text-slate-700">Directories</h3>
-                  <p className="mt-0.5 text-xs text-slate-500">{directoryTree.count} databases</p>
-                </div>
-                <button type="button" onClick={() => browseFolder('')} className="text-xs font-bold text-primary hover:underline">Root</button>
-              </div>
-              <DbDirectoryTree tree={directoryTree} selectedPath={folderPath} onOpen={browseFolder} />
-            </aside>
+      <div className="flex items-center gap-2 rounded-md border border-slate-300 bg-white px-3 focus-within:border-sky-700 focus-within:ring-1 focus-within:ring-sky-700">
+        <KokoaIcon name="search" className="h-4 w-4 shrink-0 text-primary" />
+        <input
+          ref={searchRef}
+          type="search"
+          aria-label="Search databases"
+          placeholder="Search all folders by name, path, or UUID"
+          autoComplete="off"
+          spellCheck={false}
+          value={dbSearch}
+          onChange={(event) => updateSearch(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === 'Escape' && dbSearch) {
+              event.preventDefault();
+              updateSearch('');
+            }
+            if (event.key === 'Enter' && term && pageItems.length === 1) selectDb(dbLabel(pageItems[0]));
+          }}
+          className="min-w-0 flex-1 bg-transparent py-2.5 text-base text-slate-800 outline-none"
+        />
+        <kbd aria-hidden="true" className="hidden rounded border border-slate-200 bg-slate-50 px-1.5 font-mono text-xs text-slate-500 sm:inline">/</kbd>
+      </div>
 
-            <section className="min-w-0">
-              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-300 bg-slate-50 px-5 py-2.5 lg:px-6">
-                <div className="flex min-w-0 flex-1 items-center gap-3">
-                  <button type="button" onClick={() => browseFolder(parentDbFolder(folderPath))} disabled={!folderPath || Boolean(term)} className="btn-secondary shrink-0" title="Open parent directory">Up</button>
-                  <DbBreadcrumb path={folderPath} onOpen={browseFolder} disabled={Boolean(term)} />
-                </div>
-                <div className="flex min-w-0 flex-wrap items-center justify-end gap-3 text-xs text-slate-600">
-                  <span>{refreshing ? 'Refreshing...' : inventoryMeta?.cached_at ? `Updated ${formatRelativeTime(inventoryMeta.cached_at)}` : 'Not refreshed yet'}</span>
-                  {inventoryMeta?.host_key ? <code className="hidden max-w-xs truncate rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-[11px] text-slate-600 2xl:inline" title={inventoryMeta.host_key}>{inventoryMeta.host_key}</code> : null}
-                </div>
-              </div>
+      {inventoryError ? (
+        <p role="alert" className="rounded-md border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-800">
+          Could not refresh the inventory. {inventoryMeta ? 'Showing the last cached list.' : inventoryError}
+        </p>
+      ) : null}
 
-            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-300 px-5 py-4 lg:px-6">
-              <div>
-                <h3 className="text-base font-bold text-slate-950">{term ? 'Search Results' : `Databases${folderPath ? ` in /${folderPath}` : ''}`}</h3>
-                <p className="text-sm text-slate-600">Showing {pageItems.length ? ((safePage - 1) * pageSize) + 1 : 0}-{Math.min(safePage * pageSize, visibleDbs.length)} of {visibleDbs.length}</p>
-              </div>
-              <select value={pageSize} onChange={(e) => { setPageSize(Number(e.target.value)); setPage(1); }} className="rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-sm font-semibold text-slate-800 outline-none focus:border-slate-500">
-                {[25, 50, 100, 250].map((size) => <option key={size} value={size}>{size} / page</option>)}
-              </select>
-            </div>
-            {pageItems.length ? (
-              <div>
-                <div className="hidden grid-cols-[minmax(0,1fr)_100px_150px_120px_76px] items-center gap-4 border-b border-slate-300 bg-slate-50 px-5 py-2.5 text-[11px] font-bold uppercase tracking-[0.16em] text-slate-600 md:grid lg:px-6">
-                  <span>Database</span>
-                  <span>Size</span>
-                  <span>Storage</span>
-                  <span>Runtime</span>
-                  <span className="text-right">Action</span>
-                </div>
-                {pageItems.map((db, idx) => (
-                  <DbBrowserRow key={`${dbLabel(db)}-${idx}`} db={db} onOpen={() => selectDb(dbLabel(db))} />
-                ))}
-              </div>
-            ) : (
-              <div className="px-5 py-8 lg:px-6">
-                <EmptyCards message={dbs.length ? (term ? 'No databases match this search or filter.' : 'This directory has no databases. Select a child directory from the explorer.') : 'No DBs found yet. Create one or refresh the inventory.'} />
+      <div className="grid items-start gap-3 md:grid-cols-[minmax(10rem,13rem)_minmax(0,1fr)]">
+        <aside className="panel min-w-0">
+          <h3 className="border-b border-slate-200 px-3 py-2.5 text-sm font-semibold text-slate-900">Folders</h3>
+          <DbDirectoryTree tree={directoryTree} selectedPath={term ? null : folderPath} onOpen={browseFolder} />
+        </aside>
+
+        <section className="panel min-w-0 overflow-hidden" aria-label={term ? 'Search Results' : 'Databases'}>
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-3 py-2.5">
+            <h3 className="text-sm font-semibold text-slate-900">{term ? 'Search Results' : 'Databases'}</h3>
+            <span className="text-xs text-slate-500">
+              {refreshing ? 'Refreshing…' : inventoryMeta?.cached_at ? `Updated ${formatRelativeTime(inventoryMeta.cached_at)}` : ''}
+            </span>
+          </div>
+          <div className="border-b border-slate-200 bg-slate-50 px-3 py-2">
+            {term ? <p className="text-xs text-slate-600">Searching across all folders</p> : (
+              <div className="flex items-center gap-3">
+                {folderPath ? <button type="button" onClick={() => browseFolder(parentDbFolder(folderPath))} className="btn-secondary shrink-0" aria-label="Open parent folder">Up</button> : null}
+                <DbBreadcrumb path={folderPath} onOpen={browseFolder} />
               </div>
             )}
-            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-300 bg-slate-50 px-5 py-4 text-sm text-slate-700 lg:px-6">
-              <span>Page <strong className="font-mono text-slate-950">{safePage}</strong> of <strong className="font-mono text-slate-950">{totalPages}</strong></span>
-              <div className="flex gap-2">
-                <button type="button" onClick={() => setPage(Math.max(1, safePage - 1))} disabled={safePage <= 1} className="btn-secondary">Prev</button>
-                <button type="button" onClick={() => setPage(Math.min(totalPages, safePage + 1))} disabled={safePage >= totalPages} className="btn-secondary">Next</button>
-              </div>
-            </div>
-            </section>
           </div>
-      </section>
 
-      {createModalOpen ? (
-        <CreateDbModal
-          value={newDb}
-          onChange={setNewDb}
-          onClose={closeCreateModal}
-          onSubmit={createDb}
-        />
-      ) : null}
+          {(!term && folders.length) ? (
+            <div className="grid gap-2 border-b border-slate-200 p-3 sm:grid-cols-2 2xl:grid-cols-3" aria-label="Subfolders">
+              {folders.map((folder) => (
+                <button key={folder.path} type="button" onClick={() => browseFolder(folder.path)} className="btn-secondary flex min-w-0 items-center gap-2 px-2.5 py-2 text-left" title={folder.path}>
+                  <KokoaIcon name="pathGroup" className="h-4 w-4 shrink-0 text-primary" />
+                  <span className="min-w-0 flex-1 truncate font-mono text-slate-800">{folder.name}</span>
+                  <span className="shrink-0 text-slate-500">{formatNumber(folder.count)} <span className="sr-only">databases</span></span>
+                </button>
+              ))}
+            </div>
+          ) : null}
+
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-3 py-2">
+            <div className="flex flex-wrap gap-1.5" aria-label="Database filters">
+              {['all', 'loaded', 'not_loaded', 'local', 's3'].map((item) => (
+                <button key={item} type="button" aria-pressed={filter === item} onClick={() => { setFilter(item); setPage(1); }}
+                  className={`btn-secondary ${filter === item ? '!border-sky-200 !bg-sky-50 !text-primary' : ''}`}>{dbFilterLabel(item)}</button>
+              ))}
+            </div>
+            <select aria-label="Databases per page" value={pageSize} onChange={(event) => { setPageSize(Number(event.target.value)); setPage(1); }} className="rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-700">
+              {[25, 50, 100, 250].map((size) => <option key={size} value={size}>{size} / page</option>)}
+            </select>
+          </div>
+          {pageItems.length ? (
+            <div>
+              <div className={`hidden ${inventoryColumns} items-center gap-3 border-b border-slate-200 bg-slate-50 px-3 py-2 text-[11px] font-medium text-slate-600 xl:grid`} aria-hidden="true">
+                <span>Database</span><span className="text-right">Local Size</span><span>Storage</span><span>Runtime</span><span className="text-right">Action</span>
+              </div>
+              {pageItems.map((db) => <DbBrowserRow key={dbLabel(db)} db={db} onOpen={() => selectDb(dbLabel(db))} />)}
+            </div>
+          ) : (
+            <p className="px-3 py-7 text-center text-sm text-slate-600">
+              {refreshing && !inventoryMeta ? 'Finding databases…'
+                : inventoryError && !inventoryMeta ? 'Inventory unavailable.'
+                : term ? 'No databases match. Try a shorter name, path, or UUID.'
+                : !dbs.length ? 'No databases found. Create a database or refresh the inventory.'
+                : filter !== 'all' ? 'No databases in this folder match the filter.'
+                : folders.length ? 'Choose a subfolder to see its databases.' : 'This folder contains no databases.'}
+            </p>
+          )}
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 bg-slate-50 px-3 py-2.5 text-xs text-slate-600">
+            <span role="status">
+              {pageItems.length ? `${formatNumber((safePage - 1) * pageSize + 1)}–${formatNumber((safePage - 1) * pageSize + pageItems.length)} of ${formatNumber(visibleDbs.length)} databases` : '0 databases'}
+            </span>
+            {totalPages > 1 ? <div className="flex gap-2">
+              <button type="button" onClick={() => setPage(safePage - 1)} disabled={safePage <= 1} className="btn-secondary">Prev</button>
+              <button type="button" onClick={() => setPage(safePage + 1)} disabled={safePage >= totalPages} className="btn-secondary">Next</button>
+            </div> : null}
+          </div>
+        </section>
+      </div>
+
+      {createModalOpen ? <CreateDbModal value={newDb} onChange={setNewDb} onClose={closeCreateModal} onSubmit={createDb} /> : null}
     </section>
   );
 }
@@ -1565,103 +1374,60 @@ function CreateDbModal({ value, onChange, onClose, onSubmit }) {
   );
 }
 
-function DbListSection({ title, description, tone, dbs, onOpen }) {
-  return (
-    <section className="space-y-3">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <h4 className="text-sm font-semibold text-slate-950">{title}</h4>
-          <p className="text-xs text-slate-500">{description}</p>
-        </div>
-        <span className={`rounded-full px-3 py-1 text-xs font-semibold ${tone === 'loaded' ? 'bg-emerald-50 text-emerald-700' : 'bg-slate-100 text-slate-600'}`}>{dbs.length}</span>
-      </div>
-      {dbs.length ? (
-        <div className="overflow-hidden rounded-md border border-slate-200">
-          {dbs.map((db, idx) => <DbRow key={`${dbLabel(db)}-${idx}`} db={db} onOpen={() => onOpen(dbLabel(db))} />)}
-        </div>
-      ) : (
-        <div className="rounded-md border border-dashed border-slate-300 bg-slate-50 px-4 py-5 text-sm text-slate-500">No databases in this group.</div>
-      )}
-    </section>
-  );
-}
-
-function DbRow({ db, onOpen }) {
-  return (
-    <button onClick={onOpen} className="grid w-full gap-3 border-b border-slate-200 bg-white px-4 py-3 text-left transition last:border-b-0 hover:bg-primary-soft lg:grid-cols-[minmax(0,1fr)_120px_90px_90px_90px_120px] lg:items-center">
-      <div className="min-w-0">
-        <div className="truncate font-mono text-sm font-semibold text-slate-950">{dbLabel(db)}</div>
-      </div>
-      <MiniMeta label="Size" value={formatBytes(db.local_size_bytes ?? db.size_bytes)} />
-      <MiniMeta label="Local" value={truthyLabel(db.on_local)} />
-      <MiniMeta label="S3" value={truthyLabel(db.on_s3)} />
-      <MiniMeta label="Loaded" value={truthyLabel(db.loaded)} />
-      <div className="text-right text-xs font-semibold text-emerald-700">Open DB</div>
-    </button>
-  );
-}
-
 function DbBrowserRow({ db, onOpen }) {
   const path = dbLabel(db);
-  const name = path.split('/').filter(Boolean).pop() || path;
-  const folder = dbInventoryParentPath(db);
+  const name = path.split('/').pop();
   const loaded = isLoadedDb(db);
   const onLocal = truthy(db.on_local);
   const onS3 = truthy(db.on_s3);
+  const size = db.local_size_bytes ?? (onLocal ? db.size_bytes : null);
+  const storage = onLocal && onS3 ? 'Local + S3' : onLocal ? 'Local' : onS3 ? 'S3' : 'Unavailable';
+  const localSize = size != null ? formatBytes(size) : onLocal ? 'Unknown' : 'No local copy';
+  const runtime = loaded ? 'Loaded' : 'Not loaded';
 
   return (
-    <button
-      type="button"
-      onClick={onOpen}
-      className="group grid w-full grid-cols-[minmax(0,1fr)_auto] items-center gap-4 border-b border-slate-200 px-5 py-3.5 text-left transition-colors last:border-b-0 hover:bg-slate-50 md:grid-cols-[minmax(0,1fr)_100px_150px_120px_76px] lg:px-6"
-    >
-      <span className="flex min-w-0 items-center gap-3">
-        <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-md border border-sky-200 bg-sky-50" aria-hidden="true">
-          <span className="h-3.5 w-4 rounded-sm border-2 border-sky-700 border-t-[3px]" />
-        </span>
+    <button type="button" onClick={onOpen}
+      className={`group grid w-full ${inventoryColumns} items-center gap-x-3 gap-y-1 border-b border-slate-200 px-3 py-2.5 text-left last:border-b-0 hover:bg-sky-50/60 focus-visible:outline-offset-[-2px]`}
+      aria-label={`Open ${path}, ${localSize}, ${storage}, ${runtime}`}>
+      <span className="flex min-w-0 items-center gap-2">
+        <KokoaIcon name="database" className="h-4 w-4 shrink-0 text-primary" />
         <span className="min-w-0">
-          <span className="block truncate font-mono text-sm font-bold text-slate-950 group-hover:text-primary">{name}</span>
-          <span className="mt-0.5 block truncate font-mono text-xs text-slate-600" title={path}>{folder ? `/${folder}` : '/'} · {path}</span>
+          <span className="block truncate font-mono text-xs font-semibold text-slate-900 group-hover:text-primary" title={name}>{name}</span>
+          <span className="mt-0.5 block truncate font-mono text-[11px] text-slate-600" title={path}>{path}</span>
         </span>
       </span>
-      <span className="hidden font-mono text-sm font-semibold text-slate-800 md:block">{formatBytes(db.local_size_bytes ?? db.size_bytes)}</span>
-      <span className="hidden flex-wrap items-center gap-1.5 md:flex">
-        <span className={`rounded-md border px-2 py-1 text-[10px] font-bold uppercase tracking-[0.12em] ${onLocal ? 'border-slate-300 bg-white text-slate-700' : 'border-slate-200 bg-slate-50 text-slate-400'}`}>Local</span>
-        <span className={`rounded-md border px-2 py-1 text-[10px] font-bold uppercase tracking-[0.12em] ${onS3 ? 'border-slate-300 bg-white text-slate-700' : 'border-slate-200 bg-slate-50 text-slate-400'}`}>S3</span>
+      <span className={`hidden text-right text-xs xl:block ${size != null ? 'font-mono font-semibold text-slate-800' : 'text-slate-500'}`}>{localSize}</span>
+      <span className="hidden text-xs text-slate-600 xl:block">{storage}</span>
+      <span className={`hidden items-center gap-1.5 text-xs xl:flex ${loaded ? 'font-medium text-emerald-700' : 'text-slate-600'}`}>
+        {loaded ? <span className="h-1.5 w-1.5 rounded-full bg-emerald-600" aria-hidden="true" /> : null}{runtime}
       </span>
-      <span className="hidden md:block">
-        <span className="inline-flex items-center gap-2 text-sm font-semibold text-emerald-700"><span className="h-2 w-2 rounded-full bg-emerald-600" aria-hidden="true" />{loaded ? 'Loaded' : 'Available'}</span>
-      </span>
-      <span className="flex items-center justify-end gap-1 text-sm font-bold text-primary">
-        Open <span aria-hidden="true">›</span>
-      </span>
-      <span className="col-span-2 flex flex-wrap items-center gap-2 md:hidden">
-        <span className="font-mono text-xs font-semibold text-slate-700">{formatBytes(db.local_size_bytes ?? db.size_bytes)}</span>
-        {onLocal ? <span className="rounded-md border border-slate-300 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-slate-700">Local</span> : null}
-        {onS3 ? <span className="rounded-md border border-slate-300 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-slate-700">S3</span> : null}
-        <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-700"><span className="h-1.5 w-1.5 rounded-full bg-emerald-600" aria-hidden="true" />{loaded ? 'Loaded' : 'Available'}</span>
+      <span className="justify-self-end text-xs font-semibold text-primary">Open <span aria-hidden="true">›</span></span>
+      <span className="col-span-2 flex flex-wrap items-center gap-x-2 pl-6 text-[11px] text-slate-600 xl:hidden">
+        <span className="font-mono">{localSize}</span><span aria-hidden="true">·</span>{storage}<span aria-hidden="true">·</span>
+        <span className={loaded ? 'font-medium text-emerald-700' : ''}>{runtime}</span>
       </span>
     </button>
   );
 }
 
-function DbBreadcrumb({ path, onOpen, disabled }) {
-  const parts = path ? path.split('/').filter(Boolean) : [];
+function DbBreadcrumb({ path, onOpen }) {
+  const parts = inventoryFolderParts(path);
   return (
-    <div className={`flex min-w-0 flex-wrap items-center gap-2 text-sm ${disabled ? 'opacity-50' : ''}`}>
-      <span className="shrink-0 text-[11px] font-bold uppercase tracking-[0.16em] text-slate-600">Path</span>
-      <button type="button" disabled={disabled} onClick={() => onOpen('')} className="font-semibold text-primary hover:text-slate-950">All databases</button>
-      {parts.map((part, idx) => {
-        const nextPath = parts.slice(0, idx + 1).join('/');
+    <nav aria-label="Folder path" className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs">
+      {parts.length ? <button type="button" onClick={() => onOpen('')} className="font-semibold text-primary hover:underline">All Databases</button>
+        : <span aria-current="page" className="font-semibold text-slate-900">All Databases</span>}
+      {parts.map((part, index) => {
+        const nextPath = parts.slice(0, index + 1).join('/');
         return (
-          <span key={nextPath} className="flex items-center gap-1">
-            <span className="text-slate-300">/</span>
-            <button type="button" disabled={disabled} onClick={() => onOpen(nextPath)} className="font-mono font-bold text-slate-900 hover:text-primary">{part}</button>
+          <span key={nextPath} className="flex min-w-0 items-center gap-2">
+            <span className="text-slate-400" aria-hidden="true">/</span>
+            {index === parts.length - 1
+              ? <span aria-current="page" className="font-mono font-semibold break-all text-slate-900">{part}</span>
+              : <button type="button" onClick={() => onOpen(nextPath)} className="font-mono break-all text-primary hover:underline">{part}</button>}
           </span>
         );
       })}
-      {disabled ? <span className="ml-2 text-slate-500">folder navigation hidden during search</span> : null}
-    </div>
+    </nav>
   );
 }
 
@@ -1687,8 +1453,8 @@ function DbDirectoryTree({ tree, selectedPath, onOpen }) {
 
   return (
     <div className="max-h-[340px] overflow-auto p-2 lg:max-h-[650px]">
-      <button type="button" onClick={() => onOpen('')} className={`flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-left text-sm font-bold transition-colors ${!selectedPath ? 'bg-white text-slate-950 ring-1 ring-slate-300' : 'text-slate-700 hover:bg-white'}`}>
-        <span className="flex h-6 w-6 items-center justify-center rounded border border-slate-300 bg-white text-xs text-slate-600" aria-hidden="true">/</span>
+      <button type="button" onClick={() => onOpen('')} aria-current={selectedPath === '' ? 'page' : undefined} className={`flex w-full items-center gap-2 rounded px-2 py-2 text-left text-xs font-semibold ${selectedPath === '' ? 'bg-primary-selected text-primary-deep' : 'text-slate-700 hover:bg-primary-soft'}`}>
+        <KokoaIcon name="overview" className="h-4 w-4 shrink-0 text-primary" />
         <span className="min-w-0 flex-1 truncate">All Databases</span>
         <span className="font-mono text-xs text-slate-500">{tree.count}</span>
       </button>
@@ -1706,15 +1472,14 @@ function DbDirectoryNode({ node, selectedPath, expanded, onToggle, onOpen, depth
   const selected = selectedPath === node.path;
   return (
     <div>
-      <div className={`group flex items-center rounded-md ${selected ? 'bg-white ring-1 ring-slate-300' : 'hover:bg-white'}`} style={{ paddingLeft: `${Math.min(depth, 8) * 14}px` }}>
-        <button type="button" onClick={() => onToggle(node.path)} className="flex h-8 w-7 shrink-0 items-center justify-center text-xs font-bold text-slate-500" aria-label={`${isExpanded ? 'Collapse' : 'Expand'} ${node.name}`}>
-          <span aria-hidden="true">{node.children.length ? (isExpanded ? '▾' : '▸') : '·'}</span>
-        </button>
-        <button type="button" onClick={() => onOpen(node.path)} className="flex min-w-0 flex-1 items-center gap-2 py-2 pr-2 text-left">
-          <span className="relative h-4 w-5 shrink-0" aria-hidden="true">
-            <span className="absolute left-0 top-0 h-1.5 w-2.5 rounded-t-sm bg-amber-500" />
-            <span className="absolute bottom-0 left-0 h-3.5 w-5 rounded-sm border border-amber-600 bg-amber-100" />
-          </span>
+      <div className={`flex items-center rounded ${selected ? 'bg-primary-selected' : 'hover:bg-primary-soft'}`} style={{ paddingLeft: `${depth * 9}px` }}>
+        {node.children.length ? (
+          <button type="button" onClick={() => onToggle(node.path)} className="flex h-8 w-5 shrink-0 items-center justify-center text-xs text-slate-600" aria-expanded={isExpanded} aria-label={`${isExpanded ? 'Collapse' : 'Expand'} ${node.name}`}>
+            <span aria-hidden="true">{isExpanded ? '▾' : '▸'}</span>
+          </button>
+        ) : <span className="w-5 shrink-0" aria-hidden="true" />}
+        <button type="button" onClick={() => onOpen(node.path)} aria-current={selected ? 'page' : undefined} className="flex min-w-0 flex-1 items-center gap-2 py-2 pr-2 text-left">
+          <KokoaIcon name="pathGroup" className="h-4 w-4 shrink-0 text-primary" />
           <span className={`min-w-0 flex-1 truncate font-mono text-xs ${selected ? 'font-bold text-slate-950' : 'font-semibold text-slate-700'}`} title={node.path}>{node.name}</span>
           <span className="font-mono text-[11px] text-slate-500">{node.count}</span>
         </button>
@@ -1726,622 +1491,273 @@ function DbDirectoryNode({ node, selectedPath, expanded, onToggle, onOpen, depth
   );
 }
 
-function DbOverviewPanel({ db, dbInfo, namespaces, stats, dataCount, onOpen, onRefresh }) {
-  const liveEntries = Number(dataCount?.documents?.total ?? namespaces.reduce((sum, item) => sum + Number(item.live_count ?? item.count ?? 0), 0));
-  const liveBytes = Number(dataCount?.documents?.size_bytes ?? namespaces.reduce((sum, item) => sum + Number(item.live_bytes ?? item.size_bytes ?? 0), 0));
-  const namespaceCount = Number(dataCount?.documents?.namespaces ?? namespaces.length);
-  const identityCount = Number(dataCount?.users?.total ?? 0);
-  const activeIdentityCount = Number(dataCount?.users?.active ?? 0);
-  const fileCount = Number(dataCount?.files?.total ?? 0);
-  const fileBytes = Number(dataCount?.files?.size_bytes ?? 0);
-  const metricEventCount = Number(dataCount?.metrics?.events ?? 0);
-  const sqlTableCount = Number(dataCount?.tables?.count ?? 0);
-  const sqlRowCount = Number(dataCount?.tables?.total_rows ?? 0);
-  const requestCount = Number(stats?.requests_total || 0);
-  const errorCount = Number(stats?.errors_total || 0);
-  const errorRate = requestCount > 0 ? `${((errorCount / requestCount) * 100).toFixed(1)}%` : '0%';
-  const storage = [truthy(dbInfo?.on_local) ? 'Local' : '', truthy(dbInfo?.on_s3) ? 'S3' : ''].filter(Boolean).join(' + ') || 'Unavailable';
-  const tools = [
-    { id: 'crud', icon: 'data', title: 'DocumentDB + FTS5', description: 'Browse namespaces, query records, and search indexed content.', value: formatNumber(liveEntries), detail: `${formatNumber(namespaceCount)} namespaces` },
-    { id: 'identity', icon: 'identity', title: 'Identity', description: 'Manage users, providers, tokens, status, and identity events.', value: formatNumber(identityCount), detail: `${formatNumber(activeIdentityCount)} active` },
-    { id: 'files', icon: 'files', title: 'Files', description: 'Track file metadata, owners, storage paths, and lifecycle state.', value: formatNumber(fileCount), detail: formatBytes(fileBytes) },
-    { id: 'metrics', icon: 'metrics', title: 'Metrics', description: 'Ingest metric events and query time-bucketed aggregates.', value: formatNumber(metricEventCount), detail: 'events' },
-    { id: 'sqlite', icon: 'sql', title: 'SQLiteDB', description: 'Browse tables, inspect schema, edit rows, and execute SQL.', value: formatNumber(sqlTableCount), detail: `${formatNumber(sqlRowCount)} rows` }
-  ];
-  const inventory = [
-    { label: 'Namespaces', value: formatNumber(namespaceCount) },
-    { label: 'Documents', value: formatNumber(liveEntries) },
-    { label: 'Identities', value: formatNumber(identityCount) },
-    { label: 'Files', value: formatNumber(fileCount) },
-    { label: 'Metric Events', value: formatNumber(metricEventCount) },
-    { label: 'On Disk', value: formatBytes(dbInfo?.local_size_bytes ?? dbInfo?.size_bytes ?? liveBytes) }
-  ];
+const FILE_VIEWS = [
+  { id: 'all', label: 'All Files', icon: '▧' },
+  { id: 'images', label: 'Images', icon: '▧', category: 'images' },
+  { id: 'documents', label: 'Documents', icon: '▤', category: 'documents' },
+  { id: 'processing', label: 'Processing', icon: '◌', status: 'processing' },
+  { id: 'deleted', label: 'Deleted', icon: '⊘', status: 'deleted' }
+];
 
-  return (
-    <section className="space-y-5">
-      <section className="overflow-hidden rounded-md border border-slate-300 bg-white">
-        <div className="flex flex-col gap-5 px-5 py-5 md:flex-row md:items-start md:justify-between lg:px-6">
-          <div className="min-w-0">
-            <div className="text-[10px] font-bold uppercase tracking-[0.18em] text-slate-500">Database Overview</div>
-            <h2 className="mt-2.5 break-all font-mono text-xl font-bold leading-tight tracking-tight text-slate-950">{db}</h2>
-            <div className="mt-3 flex flex-wrap items-center gap-2 text-xs text-slate-500">
-              <span className={`inline-flex items-center gap-1.5 font-semibold ${truthy(dbInfo?.loaded) ? 'text-emerald-700' : 'text-slate-600'}`}>
-                <span className={`h-1.5 w-1.5 rounded-full ${truthy(dbInfo?.loaded) ? 'bg-emerald-600' : 'bg-slate-400'}`} aria-hidden="true" />
-                {truthy(dbInfo?.loaded) ? 'Loaded' : 'Not Loaded'}
-              </span>
-              <span className="h-4 w-px bg-slate-300" aria-hidden="true" />
-              <span className="rounded border border-slate-300 bg-slate-50 px-2 py-1 font-mono text-[10px] font-semibold text-slate-600">{storage}</span>
-              <span className="text-slate-400">Live database workspace</span>
-            </div>
-          </div>
-          <button type="button" onClick={onRefresh} className="btn-secondary shrink-0 self-start">Refresh</button>
-        </div>
-
-        <div className="grid grid-cols-2 border-t border-slate-300 bg-slate-200 gap-px sm:grid-cols-3 xl:grid-cols-6">
-          {inventory.map((item) => (
-            <OverviewMetric key={item.label} label={item.label} value={item.value} />
-          ))}
-        </div>
-      </section>
-
-      <section>
-        <div className="mb-3 flex flex-wrap items-end justify-between gap-3">
-          <div>
-            <h3 className="text-base font-bold tracking-tight text-slate-950">Workspaces</h3>
-            <p className="mt-1 text-xs text-slate-500">Open a data product scoped to this database.</p>
-          </div>
-          <button type="button" onClick={() => onOpen('admin')} className="text-xs font-semibold text-primary hover:underline">Database Admin →</button>
-        </div>
-        <div className="grid overflow-hidden rounded-md border border-slate-300 bg-slate-200 gap-px md:grid-cols-2 xl:grid-cols-3">
-          {tools.map((tool) => (
-            <button key={tool.id} type="button" onClick={() => onOpen(tool.id)} className="group min-h-32 bg-white p-4 text-left transition-colors hover:bg-slate-50 focus:outline-none focus:ring-2 focus:ring-inset focus:ring-slate-400/30">
-              <div className="flex items-start justify-between gap-3">
-                <span className="inline-flex h-7 w-7 items-center justify-center rounded border border-slate-300 bg-slate-50 text-slate-600"><KokoaIcon name={tool.icon} className="h-4 w-4" /></span>
-                <span className="font-mono text-lg font-bold leading-none tracking-tight text-slate-700">{tool.value}</span>
-              </div>
-              <h4 className="mt-3 text-sm font-bold text-slate-900 group-hover:text-primary">{tool.title}</h4>
-              <p className="mt-1 text-xs leading-5 text-slate-500">{tool.description}</p>
-              <div className="mt-2 font-mono text-[10px] font-semibold uppercase tracking-wide text-primary">{tool.detail}</div>
-            </button>
-          ))}
-          <div className="min-h-32 bg-slate-50 p-4">
-            <div className="flex items-center gap-2">
-              <span className="inline-flex h-7 w-7 items-center justify-center rounded border border-slate-300 bg-white text-slate-600"><KokoaIcon name="admin" className="h-4 w-4" /></span>
-              <h4 className="text-sm font-bold text-slate-900">Database Tools</h4>
-            </div>
-            <div className="mt-3 grid gap-1.5">
-              <button type="button" onClick={() => onOpen('query')} className="flex items-center justify-between text-left text-xs font-semibold text-primary hover:underline"><span className="flex items-center gap-2"><KokoaIcon name="query" className="h-3.5 w-3.5" />Query Console</span><span aria-hidden="true">→</span></button>
-              <button type="button" onClick={() => onOpen('stats')} className="flex items-center justify-between text-left text-xs font-semibold text-primary hover:underline"><span className="flex items-center gap-2"><KokoaIcon name="stats" className="h-3.5 w-3.5" />Database Stats</span><span aria-hidden="true">→</span></button>
-              <button type="button" onClick={() => onOpen('admin')} className="flex items-center justify-between text-left text-xs font-semibold text-primary hover:underline"><span className="flex items-center gap-2"><KokoaIcon name="admin" className="h-3.5 w-3.5" />Maintenance</span><span aria-hidden="true">→</span></button>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      <section>
-        <h3 className="mb-3 text-base font-bold tracking-tight text-slate-950">Operations</h3>
-        <div className="grid overflow-hidden rounded-md border border-slate-300 bg-slate-200 gap-px lg:grid-cols-3">
-          <button type="button" onClick={() => onOpen('stats')} className="flex min-h-16 items-center justify-between gap-3 bg-white px-4 py-3 text-left hover:bg-slate-50">
-            <span><span className="block text-xs font-bold text-slate-900">Request Activity</span><span className="mt-1 block text-[10px] text-slate-500">{formatNumber(requestCount)} requests · {formatNumber(stats?.reads_total)} reads · {formatNumber(stats?.writes_total)} writes</span></span>
-            <span className={`font-mono text-xs font-semibold ${errorCount > 0 ? 'text-rose-700' : 'text-slate-500'}`}>{formatNumber(errorCount)} errors · {errorRate}</span>
-          </button>
-          <button type="button" onClick={() => onOpen('query')} className="flex min-h-16 items-center justify-between gap-3 bg-white px-4 py-3 text-left hover:bg-slate-50">
-            <span className="flex items-center gap-3"><KokoaIcon name="query" className="h-4 w-4 text-slate-500" /><span><span className="block text-xs font-bold text-slate-900">Query Console</span><span className="mt-1 block text-[10px] text-slate-500">Run any database command.</span></span></span><span className="text-primary" aria-hidden="true">→</span>
-          </button>
-          <button type="button" onClick={() => onOpen('admin')} className="flex min-h-16 items-center justify-between gap-3 bg-white px-4 py-3 text-left hover:bg-slate-50">
-            <span className="flex items-center gap-3"><KokoaIcon name="admin" className="h-4 w-4 text-slate-500" /><span><span className="block text-xs font-bold text-slate-900">Database Admin</span><span className="mt-1 block text-[10px] text-slate-500">Snapshots, backups, and jobs.</span></span></span><span className="text-primary" aria-hidden="true">→</span>
-          </button>
-        </div>
-      </section>
-    </section>
-  );
-}
-
-function OverviewMetric({ label, value }) {
-  return (
-    <div className="min-w-0 bg-white px-4 py-3.5">
-      <div className="break-words font-mono text-lg font-bold leading-none tracking-tight text-primary">{value ?? 'n/a'}</div>
-      <div className="mt-2 text-[10px] font-medium text-slate-500">{label}</div>
-    </div>
-  );
-}
-
-function DatastoreSubnav({ view, onView, namespaces, selected, onSelect, namespaceCount, onRefresh, onAdd, onDelete }) {
-  return (
-    <DataBrowserTabs
-      label="DocumentDB"
-      tabs={[
-        { id: 'home', label: 'Data' },
-        { id: 'query', label: 'Query' },
-        { id: 'fts', label: 'FTS5 Index' },
-        { id: 'namespaces', label: `Namespaces${namespaceCount ? ` (${namespaceCount})` : ''}` }
-      ]}
-      active={view}
-      onChange={onView}
-      actions={(
-        <>
-          {view !== 'fts' ? <button type="button" onClick={onRefresh} className="btn-secondary">Refresh{view === 'home' ? '' : ' namespaces'}</button> : null}
-          {view === 'home' ? <button type="button" onClick={onAdd} className="btn-primary">Add New Entry</button> : null}
-          {view === 'home' ? (
-            <button
-              type="button"
-              onClick={onDelete}
-              disabled={!selected}
-              className="inline-flex h-8 w-8 items-center justify-center rounded text-danger transition hover:bg-rose-50"
-              aria-label="Delete Entry"
-              title="Delete Entry"
-            >
-              <svg viewBox="0 0 24 24" className="h-4 w-4" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true">
-                <path strokeLinecap="round" strokeLinejoin="round" d="M4 7h16M9 7V4h6v3m-8 0 1 13h8l1-13M10 11v5m4-5v5" />
-              </svg>
-            </button>
-          ) : null}
-        </>
-      )}
-    />
-  );
-}
-
-function NamespaceTabs({ tabs, active, onSelect, onClose }) {
-  return null 
-
-  if (!tabs.length) return null;
-  return (
-    <section className="flex flex-wrap items-center justify-between gap-3">
-      <div className="flex min-w-0 items-center flex-wrap gap-2">
-        <div className="text-xs font-medium text-muted">Namespaces:</div>
-        {tabs.map((namespace) => (
-          <div key={namespace} className={`flex items-center overflow-hidden rounded-lg border text-sm ${active === namespace ? 'border-slate-950 bg-slate-950 text-white' : 'border-slate-200 bg-white text-slate-700'}`}>
-            <button onClick={() => onSelect(namespace)} className="px-3 py-2 font-mono text-xs font-semibold">{namespace}</button>
-            <button onClick={() => onClose(namespace)} className={`border-l px-2 py-2 text-xs font-semibold ${active === namespace ? 'border-white/20 hover:bg-white/10' : 'border-slate-200 hover:bg-slate-100'}`}>x</button>
-          </div>
-        ))}
-      </div>
-    </section>
-  );
-}
+const FILE_STATUSES = ['active', 'pending', 'processing', 'archived', 'deleted'];
+const EMPTY_FILE_QUERY = { search: '', bucket: '', status: '', owner_type: '', owner_id: '', storage_backend: '', content_type: '', sort: '', category: '', page: 1, perPage: 25 };
 
 function FileCatalogPanel({ db, gateway, runStatusCall, showToast }) {
-  const [mode, setMode] = useState('files');
   const [fileScope, setFileScope] = useState('all');
-  const [requestOpen, setRequestOpen] = useState(false);
-  const [listResponse, setListResponse] = useState(null);
-  const [listDurationMs, setListDurationMs] = useState(null);
-  const [actionResponse, setActionResponse] = useState(null);
-  const [actionDurationMs, setActionDurationMs] = useState(null);
+  const [queryOpen, setQueryOpen] = useState(false);
+  const [draft, setDraft] = useState(EMPTY_FILE_QUERY);
+  const [applied, setApplied] = useState(EMPTY_FILE_QUERY);
+  const [listResult, setListResult] = useState(null);
   const [selectedFile, setSelectedFile] = useState(null);
-  const [detailOpen, setDetailOpen] = useState(false);
-  const [updateLookupId, setUpdateLookupId] = useState('');
-  const [query, setQuery] = useState({
-    search: '',
-    bucket: '',
-    status: '',
-    owner_type: '',
-    owner_id: '',
-    storage_backend: '',
-    content_type: '',
-    category: '',
-    page: '1',
-    perPage: '25'
-  });
-  const [form, setForm] = useState(() => emptyFileForm('create'));
-
-  const request = buildFileRequest(db, mode, form, query);
-  const requestText = pretty(request);
-  const files = extractArray(listResponse, ['data.items', 'items']);
-  const totalFiles = listResponse?.data?.total_items;
+  const [modal, setModal] = useState(null);
+  const queryId = useId();
+  const queryButton = useRef(null);
+  const listRequestId = useRef(0);
+  const currentView = FILE_VIEWS.find((view) => view.id === fileScope);
+  const nextQuery = { ...draft, perPage: applied.perPage, page: 1 };
+  const files = extractArray(listResult?.data, ['data.items', 'items']);
+  const totalFiles = listResult?.data?.data?.total_items;
 
   useEffect(() => {
-    if (db) void runFileRequest(buildFileListRequest(db, query), { silent: true });
+    if (db) void refreshFiles(EMPTY_FILE_QUERY);
+    return () => { listRequestId.current += 1; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [db]);
 
-  function updateQuery(patch) {
-    setQuery((prev) => ({ ...prev, ...patch }));
-  }
-
-  function updateForm(patch) {
-    setForm((prev) => ({ ...prev, ...patch }));
-  }
-
-  async function runFileRequest(nextRequest = request, opts = {}) {
-    if (!db) return showToast('Select a DB first', true);
-    if (!nextRequest) return;
-    const runner = async () => {
+  async function refreshFiles(query = applied, scope = fileScope) {
+    const requestId = ++listRequestId.current;
+    await runStatusCall(async () => {
       const started = performance.now();
-      const data = await gateway(nextRequest);
-      const elapsed = performance.now() - started;
-      if (nextRequest.operation === 'file_query') {
-        setListResponse(data);
-        setListDurationMs(elapsed);
-      } else {
-        setActionResponse(data);
-        setActionDurationMs(elapsed);
+      const data = await gateway(buildFileListRequest(db, query));
+      if (requestId === listRequestId.current) {
+        setFileScope(scope);
+        setApplied(query);
+        setListResult({ data, durationMs: performance.now() - started });
       }
-      return data;
-    };
-    if (opts.silent) {
-      try {
-        return await runner();
-      } catch (_) {
-        // Keep initial render quiet if the backend is not reachable yet.
-      }
-      return null;
-    }
-    return runStatusCall(runner);
-  }
-
-  async function refreshFiles(page = query.page, perPage = query.perPage) {
-    const next = { ...query, page: String(page), perPage: String(perPage) };
-    setQuery(next);
-    await runFileRequest(buildFileListRequest(db, next));
-  }
-
-  async function selectFileScope(scope) {
-    setFileScope(scope);
-    const status = scope === 'processing' ? 'processing' : scope === 'deleted' ? 'deleted' : '';
-    const category = scope === 'images' || scope === 'documents' ? scope : '';
-    const next = { ...query, status, content_type: '', category, page: '1' };
-    setQuery(next);
-    await runFileRequest(buildFileListRequest(db, next));
-  }
-
-  function changeMode(nextMode) {
-    setMode(nextMode);
-    setRequestOpen(false);
-    setActionResponse(null);
-    setActionDurationMs(null);
-    if (nextMode === 'users') {
-      void runIdentityRequest(buildIdentityListRequest(db, userQuery), { silent: true });
-    } else if (nextMode === 'add') {
-      setForm(emptyFileForm('create'));
-      setSelectedFile(null);
-    }
-    if (nextMode === 'update' && selectedFile) loadFileIntoForm(selectedFile);
-    if (nextMode === 'files') {
-      const nextQuery = {
-        ...query,
-        owner_type: '',
-        owner_id: '',
-        storage_backend: '',
-        content_type: '',
-        category: '',
-        page: '1'
-      };
-      setQuery(nextQuery);
-      void runFileRequest(buildFileListRequest(db, nextQuery), { silent: true });
-    }
-  }
-
-  function loadFileIntoForm(file) {
-    if (!file) return;
-    setSelectedFile(file);
-    updateForm({
-      id: file.id || '',
-      bucket: file.bucket || 'default',
-      storage_backend: file.storage_backend || '',
-      storage_path: file.storage_path || '',
-      filename: file.filename || '',
-      content_type: file.content_type || '',
-      size_bytes: file.size_bytes === undefined || file.size_bytes === null ? '' : String(file.size_bytes),
-      sha256: file.sha256 || '',
-      status: file.status || 'active',
-      owner_type: file.owner_type || '',
-      owner_id: file.owner_id || '',
-      uploaded_at: file.uploaded_at || '',
-      expires_at: file.expires_at || '',
-      metadataText: pretty(file.metadata || {}),
-      action: 'update',
-      purge: false
     });
+  }
+
+  function selectFileScope(scope) {
+    const view = FILE_VIEWS.find((item) => item.id === scope);
+    const next = { ...applied, status: view.status || '', category: view.category || '', content_type: '', page: 1 };
+    setDraft(next);
+    setQueryOpen(false);
+    void refreshFiles(next, scope);
+  }
+
+  function resetQuery() {
+    setDraft({ ...EMPTY_FILE_QUERY, status: currentView.status || '', category: currentView.category || '' });
+  }
+
+  function openFileForm(file) {
+    const form = emptyFileForm();
+    if (file) {
+      for (const field of Object.keys(form)) {
+        if (field !== 'metadataText') form[field] = String(file[field] ?? '');
+      }
+      form.metadataText = pretty(file.metadata || {});
+    }
+    setSelectedFile(null);
+    setModal({ editing: !!file, form });
   }
 
   async function viewFile(file) {
-    if (!file?.id) return;
     setSelectedFile(file);
-    setDetailOpen(true);
     await runStatusCall(async () => {
-      const started = performance.now();
       const data = await gateway({ db, operation: 'file_get', payload: { id: file.id } });
-      setActionResponse(data);
-      setActionDurationMs(performance.now() - started);
-      setSelectedFile(data?.data?.item || file);
-      return data;
+      setSelectedFile((current) => current === file ? data?.data?.item || file : current);
     });
-  }
-
-  async function loadFileForUpdate() {
-    const id = updateLookupId.trim();
-    if (!id) return showToast('Enter a file id first', true);
-    const data = await runFileRequest({ db, operation: 'file_get', payload: { id } });
-    const file = data?.data?.item;
-    if (!file) return;
-    loadFileIntoForm(file);
-    showToast('File metadata loaded');
   }
 
   async function submitMetadata() {
-    if (!form.storage_backend.trim()) return showToast('Storage backend is required', true);
-    if (!form.storage_path.trim()) return showToast('Storage path is required', true);
-    if (mode === 'update' && !form.id.trim()) return showToast('File id is required for updates', true);
-    const nextRequest = buildFileRequest(db, mode, form, query);
-    if (nextRequest.payload?.__invalid_metadata_json) return showToast(`Invalid metadata JSON: ${nextRequest.payload.__invalid_metadata_json}`, true);
-    const data = await runFileRequest(nextRequest);
-    if (!data) return;
-    showToast(mode === 'add' ? 'File metadata added' : 'File metadata updated');
-    const item = data?.data?.item;
-    if (item) {
-      setSelectedFile(item);
-      if (mode === 'update') loadFileIntoForm(item);
+    const { editing, form } = modal;
+    const [metadata, error] = tryParseJson(form.metadataText || '{}');
+    if (error) return `Invalid metadata JSON: ${error.message}`;
+    if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata)) return 'Metadata must be a JSON object.';
+    try {
+      await gateway({
+        db,
+        operation: editing ? 'file_update' : 'file_create',
+        payload: buildFileMetadataPayload(form, metadata)
+      });
+    } catch (error) {
+      return error.message || 'Could not save file metadata.';
     }
-    await runFileRequest(buildFileListRequest(db, query), { silent: true });
+    setModal(null);
+    showToast(editing ? 'File metadata updated' : 'File metadata added');
+    await refreshFiles();
   }
 
   async function deleteSelectedFile(purge = false) {
-    const id = selectedFile?.id || form.id;
-    if (!id) return showToast('Select a file first', true);
+    if (!selectedFile?.id) return;
     const label = purge ? 'Purge metadata' : 'Soft delete metadata';
-    if (!window.confirm(`${label} for ${id}? Actual object bytes are not deleted.`)) return;
-    await runStatusCall(async () => {
-      const started = performance.now();
-      const data = await gateway({ db, operation: 'file_delete', payload: cleanPayload({ id, purge }) });
-      setActionResponse(data);
-      setActionDurationMs(performance.now() - started);
-      setDetailOpen(false);
-      setSelectedFile(null);
-      setForm(emptyFileForm('create'));
-      await runFileRequest(buildFileListRequest(db, query), { silent: true });
-      return data;
-    });
-  }
-
-  async function copyFileRequest() {
-    await navigator.clipboard.writeText(requestText);
-    showToast('File request copied');
+    if (!window.confirm(`${label} for ${selectedFile.id}? Actual object bytes are not deleted.`)) return;
+    const result = await runStatusCall(() => gateway({
+      db,
+      operation: 'file_delete',
+      payload: { id: selectedFile.id, purge }
+    }));
+    if (!result) return;
+    setSelectedFile(null);
+    showToast(purge ? 'File metadata purged' : 'File metadata soft deleted');
+    await refreshFiles();
   }
 
   return (
-    <section className="space-y-4">
-      <FileCatalogSubnav mode={mode} onMode={changeMode} totalFiles={totalFiles} onRefresh={() => refreshFiles()} />
-
-      {mode === 'files' ? (
-        <DataBrowserFrame
-          label="File Views"
-          items={[
-            { id: 'all', label: 'All Files', count: fileScope === 'all' ? totalFiles : undefined, icon: '▧' },
-            { id: 'images', label: 'Images', count: fileScope === 'images' ? totalFiles : undefined, icon: '▧' },
-            { id: 'documents', label: 'Documents', count: fileScope === 'documents' ? totalFiles : undefined, icon: '▤' },
-            { id: 'processing', label: 'Processing', count: fileScope === 'processing' ? totalFiles : undefined, icon: '◌' },
-            { id: 'deleted', label: 'Deleted', count: fileScope === 'deleted' ? totalFiles : undefined, icon: '⊘' }
-          ]}
-          selected={fileScope}
-          onSelect={selectFileScope}
-          searchPlaceholder="Filter file views..."
-        >
-          <div className="data-browser-stack min-w-0">
-            <FileBrowseToolbar form={query} onChange={updateQuery} onRun={() => refreshFiles(1, query.perPage)} onReset={() => {
-              setFileScope('all');
-              const next = { ...query, search: '', bucket: '', status: '', category: '', page: '1' };
-              setQuery(next);
-              void runFileRequest(buildFileListRequest(db, next));
-            }} />
-            <FileCatalogTable
-              title={fileScope === 'all' ? 'All Files' : fileScope === 'images' ? 'Images' : fileScope === 'documents' ? 'Documents' : fileScope === 'processing' ? 'Processing Files' : 'Deleted Files'}
-              files={files}
-              response={listResponse}
-              durationMs={listDurationMs}
-              onView={viewFile}
-              onPage={(page) => refreshFiles(page, query.perPage)}
-              onPageSize={(pageSize) => refreshFiles(1, pageSize)}
-            />
+    <DataBrowserFrame
+      label="Files"
+      showItemCount={false}
+      items={FILE_VIEWS.map((view) => ({ ...view, count: view.id === fileScope ? totalFiles : undefined }))}
+      selected={fileScope}
+      onSelect={selectFileScope}
+      searchPlaceholder="Filter file views..."
+    >
+      <section aria-label="Files workspace" className={`data-browser-stack min-w-0 ${queryOpen ? 'workspace-query-open' : ''}`}>
+        <div className="shrink-0">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-panel-line bg-slate-50 px-4 py-2">
+            <h4 className="min-w-0 font-mono text-xs font-bold text-slate-900">{currentView.label}</h4>
+            <div className="flex flex-wrap gap-2">
+              <button ref={queryButton} type="button" onClick={() => setQueryOpen(!queryOpen)} aria-expanded={queryOpen} aria-controls={queryOpen ? queryId : undefined} className={queryOpen ? 'btn-primary' : 'btn-secondary'}>Query</button>
+              <WorkspaceActions addLabel="Add File" refreshLabel="Refresh Files" onAdd={() => openFileForm()} onRefresh={() => refreshFiles()} />
+            </div>
           </div>
-        </DataBrowserFrame>
+          {queryOpen ? (
+            <WorkspaceQuery
+              id={queryId}
+              title="File Query"
+              request={buildFileListRequest(db, nextQuery)}
+              onClose={() => { setQueryOpen(false); queryButton.current?.focus(); }}
+              onRun={() => refreshFiles(nextQuery)}
+              onReset={resetQuery}
+              showToast={showToast}
+            >
+              <FileCatalogQuery form={draft} onChange={(patch) => setDraft((current) => ({ ...current, ...patch }))} />
+            </WorkspaceQuery>
+          ) : null}
+        </div>
+        <FileCatalogTable
+          title="Files"
+          files={files}
+          response={listResult?.data}
+          durationMs={listResult?.durationMs}
+          onView={viewFile}
+          onEdit={openFileForm}
+          onPage={(page) => refreshFiles({ ...applied, page })}
+          onPageSize={(perPage) => refreshFiles({ ...applied, page: 1, perPage })}
+        />
+      </section>
+
+      {modal ? (
+        <WorkspaceDialog
+          icon="files"
+          title={modal.editing ? 'Edit File' : 'Add File'}
+          subtitle={modal.editing
+            ? <code className="min-w-0 break-all">{modal.form.filename || modal.form.id}</code>
+            : 'Register file metadata without uploading the file bytes.'}
+          submitLabel={modal.editing ? 'Save Changes' : 'Add File'}
+          busyLabel={modal.editing ? 'Saving...' : 'Adding...'}
+          onClose={() => setModal(null)}
+          onSubmit={submitMetadata}
+          canSubmit={!!(modal.form.storage_backend.trim() && modal.form.storage_path.trim())}
+        >
+          <FileCatalogForm form={modal.form} onChange={(patch) => setModal((current) => ({ ...current, form: { ...current.form, ...patch } }))} editing={modal.editing} />
+        </WorkspaceDialog>
       ) : null}
 
-      {mode === 'query' ? (
-        <>
-          <section className="panel">
-            <FilePanelHeader title="Query Files" description="Build an advanced file metadata query without changing the currently selected file." actionLabel="Run Query" onAction={() => refreshFiles(1, query.perPage)} onCopy={copyFileRequest} />
-            <FileCatalogQuery form={query} onChange={updateQuery} />
-            <FileRequestPreview open={requestOpen} onToggle={() => setRequestOpen((value) => !value)} requestText={requestText} />
-          </section>
-          <FileCatalogTable
-            title="Query Results"
-            files={files}
-            response={listResponse}
-            durationMs={listDurationMs}
-            onView={viewFile}
-            onPage={(page) => refreshFiles(page, query.perPage)}
-            onPageSize={(pageSize) => refreshFiles(1, pageSize)}
-          />
-        </>
-      ) : null}
-
-      {mode === 'add' ? (
-        <>
-          <section className="panel">
-            <FilePanelHeader title="Add File Metadata" description="Register metadata for a file your application stores locally, on S3, or through another backend." actionLabel="Register Metadata" onAction={submitMetadata} onCopy={copyFileRequest} />
-            <FileCatalogForm form={form} onChange={updateForm} mode="add" />
-            <FileRequestPreview open={requestOpen} onToggle={() => setRequestOpen((value) => !value)} requestText={requestText} />
-          </section>
-          {actionResponse ? <ResponsePanel title="Add File Response" data={actionResponse} durationMs={actionDurationMs} /> : null}
-        </>
-      ) : null}
-
-      {mode === 'update' ? (
-        <>
-          {!form.id || form.action !== 'update' ? (
-            <FileUpdateLookup value={updateLookupId} onChange={setUpdateLookupId} onLoad={loadFileForUpdate} onBrowse={() => setMode('files')} />
-          ) : (
-            <section className="panel">
-              <FilePanelHeader title="Update File Metadata" description={`Editing ${form.filename || form.id}. Storage bytes are not modified by this operation.`} actionLabel="Save Changes" onAction={submitMetadata} onCopy={copyFileRequest} />
-              <FileCatalogForm form={form} onChange={updateForm} mode="update" />
-              <FileRequestPreview open={requestOpen} onToggle={() => setRequestOpen((value) => !value)} requestText={requestText} />
-            </section>
-          )}
-          {actionResponse ? <ResponsePanel title="Update File Response" data={actionResponse} durationMs={actionDurationMs} /> : null}
-        </>
-      ) : null}
-
-      {detailOpen && selectedFile ? (
+      {selectedFile ? (
         <FileCatalogDetail
           file={selectedFile}
-          onClose={() => setDetailOpen(false)}
-          onEdit={() => {
-            loadFileIntoForm(selectedFile);
-            setDetailOpen(false);
-            setActionResponse(null);
-            setActionDurationMs(null);
-            setMode('update');
-          }}
-          onSoftDelete={() => deleteSelectedFile(false)}
+          onClose={() => setSelectedFile(null)}
+          onEdit={() => openFileForm(selectedFile)}
+          onSoftDelete={() => deleteSelectedFile()}
           onPurge={() => deleteSelectedFile(true)}
         />
       ) : null}
-    </section>
-  );
-}
-
-function FileCatalogSubnav({ mode, onMode, totalFiles, onRefresh }) {
-  return (
-    <DataBrowserTabs
-      label="Files"
-      tabs={[
-        { id: 'files', label: `Data${totalFiles !== undefined ? ` (${formatNumber(totalFiles)})` : ''}` },
-        { id: 'query', label: 'Query' },
-        { id: 'add', label: 'Add File' },
-        { id: 'update', label: 'Update' }
-      ]}
-      active={mode}
-      onChange={onMode}
-      actions={mode === 'files' || mode === 'query' ? <button onClick={onRefresh} className="btn-secondary">Refresh Files</button> : null}
-    />
-  );
-}
-
-function FileBrowseToolbar({ form, onChange, onRun, onReset }) {
-  return (
-    <section className="panel p-4">
-      <div className="grid gap-3 lg:grid-cols-[minmax(220px,1fr)_minmax(160px,0.45fr)_minmax(140px,0.35fr)_auto] lg:items-end">
-        <Field label="Find Files" value={form.search} onChange={(search) => onChange({ search })} placeholder="Filename, path, owner id" />
-        <Field label="Bucket" value={form.bucket} onChange={(bucket) => onChange({ bucket })} placeholder="All buckets" />
-        <label className="block">
-          <span className="field-label">Status</span>
-          <select value={form.status} onChange={(event) => onChange({ status: event.target.value })} className="field-input">
-            {['', 'active', 'deleted', 'pending', 'archived'].map((status) => <option key={status || 'all'} value={status}>{status || 'All Statuses'}</option>)}
-          </select>
-        </label>
-        <div className="flex gap-2">
-          <button type="button" onClick={onRun} className="btn-primary">Search</button>
-          <button type="button" onClick={onReset} className="btn-secondary">Reset</button>
-        </div>
-      </div>
-    </section>
-  );
-}
-
-function FilePanelHeader({ title, description, actionLabel, onAction, onCopy }) {
-  return (
-    <div className="panel-header-row">
-      <div>
-        <h3 className="text-sm font-semibold text-slate-950">{title}</h3>
-        <p className="mt-1 text-xs text-slate-500">{description}</p>
-      </div>
-      <div className="flex flex-wrap gap-2">
-        <button type="button" onClick={onCopy} className="btn-secondary">Copy Request</button>
-        <button type="button" onClick={onAction} className="btn-primary">{actionLabel}</button>
-      </div>
-    </div>
-  );
-}
-
-function FileRequestPreview({ open, onToggle, requestText }) {
-  return (
-    <CollapsiblePanel title="Request Preview" description="Exact gateway request generated from this form." open={open} onToggle={onToggle}>
-      <div className="p-4"><JsonEditor value={requestText} onChange={() => {}} minHeight="220px" readOnly /></div>
-    </CollapsiblePanel>
-  );
-}
-
-function FileUpdateLookup({ value, onChange, onLoad, onBrowse }) {
-  return (
-    <section className="panel">
-      <div className="panel-header">
-        <h3 className="text-sm font-semibold text-slate-950">Choose A File To Update</h3>
-        <p className="mt-1 text-xs text-slate-500">Open a file from Browse and choose Edit, or load its metadata directly by id.</p>
-      </div>
-      <div className="grid gap-4 p-5 md:grid-cols-[minmax(0,1fr)_auto] md:items-end">
-        <Field label="File Id" value={value} onChange={onChange} placeholder="Dashless UUID" />
-        <div className="flex gap-2">
-          <button type="button" onClick={onBrowse} className="btn-secondary">Browse Files</button>
-          <button type="button" onClick={onLoad} className="btn-primary">Load File</button>
-        </div>
-      </div>
-    </section>
+    </DataBrowserFrame>
   );
 }
 
 function FileCatalogQuery({ form, onChange }) {
   return (
-    <div className="grid gap-3 p-4 md:grid-cols-3">
-      <Field label="Search" value={form.search} onChange={(search) => onChange({ search })} placeholder="filename, path, owner id" />
-      <Field label="Bucket" value={form.bucket} onChange={(bucket) => onChange({ bucket })} placeholder="avatars" />
-      <label className="block">
-        <span className="field-label">Status</span>
-        <select value={form.status} onChange={(event) => onChange({ status: event.target.value })} className="field-input">
-          {['', 'active', 'deleted', 'pending', 'archived'].map((status) => <option key={status || 'all'} value={status}>{status || 'All'}</option>)}
-        </select>
-      </label>
-      <Field label="Owner Type" value={form.owner_type} onChange={(owner_type) => onChange({ owner_type })} placeholder="user" />
-      <Field label="Owner Id" value={form.owner_id} onChange={(owner_id) => onChange({ owner_id })} placeholder="user_123" />
-      <Field label="Backend" value={form.storage_backend} onChange={(storage_backend) => onChange({ storage_backend })} placeholder="s3, local, external" />
-      <Field label="Content Type" value={form.content_type} onChange={(content_type) => onChange({ content_type })} placeholder="image/png" />
-      <Field label="Page" value={form.page} onChange={(page) => onChange({ page })} />
-      <Field label="Per Page" value={form.perPage} onChange={(perPage) => onChange({ perPage })} />
+    <div className="sqlite-query-builder">
+      <div className="workspace-query-fields">
+        <Field label="Search" value={form.search} onChange={(search) => onChange({ search })} placeholder="Filename, path, file or owner ID" />
+        <Field label="Bucket" value={form.bucket} onChange={(bucket) => onChange({ bucket })} placeholder="All buckets" />
+        <label className="block">
+          <span className="field-label">Status</span>
+          <select value={form.status} onChange={(event) => onChange({ status: event.target.value })} className="field-input">
+            <option value="">Any non-deleted status</option>
+            {FILE_STATUSES.map((status) => <option key={status} value={status}>{status}</option>)}
+          </select>
+        </label>
+        <Field label="Owner Type" value={form.owner_type} onChange={(owner_type) => onChange({ owner_type })} placeholder="user" />
+        <Field label="Owner ID" value={form.owner_id} onChange={(owner_id) => onChange({ owner_id })} placeholder="user_123" />
+        <Field label="Storage Backend" value={form.storage_backend} onChange={(storage_backend) => onChange({ storage_backend })} placeholder="s3, local, external" />
+        <Field label="Content Type" value={form.content_type} onChange={(content_type) => onChange({ content_type })} placeholder="image/png" />
+        <Field label="Sort" value={form.sort} onChange={(sort) => onChange({ sort })} placeholder="uploaded_at desc" />
+      </div>
     </div>
   );
 }
 
-function FileCatalogForm({ form, onChange, mode }) {
+function FileCatalogForm({ form, onChange, editing }) {
+  const [formatError, setFormatError] = useState('');
+  const metadataId = useId();
+
+  function formatMetadata() {
+    try {
+      onChange({ metadataText: formatJsonText(form.metadataText || '{}') });
+      setFormatError('');
+    } catch (error) {
+      setFormatError(error.message);
+    }
+  }
+
   return (
-    <div className="space-y-4 p-4">
-      <div>
-        <h4 className="text-xs font-semibold uppercase tracking-wide text-slate-500">Storage Location</h4>
-        <p className="mt-1 text-xs text-slate-400">Kokoa stores this metadata; your application remains responsible for the actual file bytes.</p>
-      </div>
-      <div className="grid gap-3 md:grid-cols-3">
-        <Field label={mode === 'update' ? 'File Id' : 'File Id (Optional)'} value={form.id} onChange={(id) => onChange({ id })} placeholder="Generated when omitted" disabled={mode === 'update'} />
-        <Field label="Bucket" value={form.bucket} onChange={(bucket) => onChange({ bucket })} placeholder="default" />
-        <label className="block">
-          <span className="field-label">Status</span>
-          <select value={form.status} onChange={(event) => onChange({ status: event.target.value })} className="field-input">
-            {['active', 'pending', 'deleted', 'archived'].map((status) => <option key={status} value={status}>{status}</option>)}
-          </select>
-        </label>
-        <Field label="Storage Backend (Required)" value={form.storage_backend} onChange={(storage_backend) => onChange({ storage_backend })} placeholder="s3, local, external" />
-        <Field label="Storage Path (Required)" value={form.storage_path} onChange={(storage_path) => onChange({ storage_path })} placeholder="s3://bucket/path/file.png" className="md:col-span-2" />
-      </div>
-      <div className="border-t border-slate-200 pt-4">
-        <h4 className="text-xs font-semibold uppercase tracking-wide text-slate-500">File Details</h4>
-      </div>
-      <div className="grid gap-3 md:grid-cols-3">
-        <Field label="Filename" value={form.filename} onChange={(filename) => onChange({ filename })} placeholder="avatar.png" />
-        <Field label="Content Type" value={form.content_type} onChange={(content_type) => onChange({ content_type })} placeholder="image/png" />
-        <Field label="Size Bytes" value={form.size_bytes} onChange={(size_bytes) => onChange({ size_bytes })} placeholder="182331" />
-        <Field label="SHA256" value={form.sha256} onChange={(sha256) => onChange({ sha256 })} placeholder="abc123..." />
-        <Field label="Owner Type" value={form.owner_type} onChange={(owner_type) => onChange({ owner_type })} placeholder="user" />
-        <Field label="Owner Id" value={form.owner_id} onChange={(owner_id) => onChange({ owner_id })} placeholder="u123" />
-        <Field label="Uploaded At" value={form.uploaded_at} onChange={(uploaded_at) => onChange({ uploaded_at })} placeholder="2026-06-28T12:00:00Z" />
-        <Field label="Expires At" value={form.expires_at} onChange={(expires_at) => onChange({ expires_at })} placeholder="optional RFC3339" />
-      </div>
-      <div className="border-t border-slate-200 pt-4">
-        <div className="mb-2 flex items-center justify-between gap-3">
-          <span className="field-label mb-0">Metadata JSON</span>
-          <button type="button" onClick={() => onChange({ metadataText: formatJsonText(form.metadataText || '{}') })} className="btn-label">Format</button>
+    <>
+      {editing ? <div className="sqlite-row-keys"><span className="field-label mb-0">File ID</span><code className="min-w-0 break-all text-xs font-semibold">{form.id}</code></div> : null}
+      <section className="space-y-2.5">
+        <h4 className="field-label">Storage Location</h4>
+        <div className="sqlite-row-fields">
+          <Field label="Storage Backend (Required)" value={form.storage_backend} onChange={(storage_backend) => onChange({ storage_backend })} placeholder="s3, local, external" />
+          <Field label="Bucket" value={form.bucket} onChange={(bucket) => onChange({ bucket })} placeholder="default" />
+          <Field label="Storage Path (Required)" value={form.storage_path} onChange={(storage_path) => onChange({ storage_path })} placeholder="s3://bucket/path/file.png" className="sm:col-span-2" />
         </div>
-        <JsonEditor value={form.metadataText} onChange={(metadataText) => onChange({ metadataText })} minHeight="220px" />
-      </div>
-    </div>
+      </section>
+      <section className="space-y-2.5 border-t border-panel-line pt-3">
+        <h4 className="field-label">File Details</h4>
+        <div className="sqlite-row-fields">
+          <Field label="Filename" value={form.filename} onChange={(filename) => onChange({ filename })} placeholder="avatar.png" />
+          <label className="block">
+            <span className="field-label">Status</span>
+            <select value={form.status} onChange={(event) => onChange({ status: event.target.value })} className="field-input">
+              {[...new Set([...FILE_STATUSES, form.status])].map((status) => <option key={status} value={status}>{status}</option>)}
+            </select>
+          </label>
+          <Field label="Content Type" value={form.content_type} onChange={(content_type) => onChange({ content_type })} placeholder="image/png" />
+          <Field label="Size (Bytes)" type="number" value={form.size_bytes} onChange={(size_bytes) => onChange({ size_bytes })} placeholder="182331" />
+          {!editing ? <Field label="File ID (Optional)" value={form.id} onChange={(id) => onChange({ id })} placeholder="Generated when omitted" /> : null}
+          <Field label="SHA256" value={form.sha256} onChange={(sha256) => onChange({ sha256 })} />
+        </div>
+      </section>
+      <section className="space-y-2.5 border-t border-panel-line pt-3">
+        <h4 className="field-label">Ownership and Lifecycle</h4>
+        <div className="sqlite-row-fields">
+          <Field label="Owner Type" value={form.owner_type} onChange={(owner_type) => onChange({ owner_type })} placeholder="user" />
+          <Field label="Owner ID" value={form.owner_id} onChange={(owner_id) => onChange({ owner_id })} placeholder="u123" />
+          <Field label="Uploaded At" value={form.uploaded_at} onChange={(uploaded_at) => onChange({ uploaded_at })} placeholder="RFC3339 timestamp" />
+          <Field label="Expires At" value={form.expires_at} onChange={(expires_at) => onChange({ expires_at })} placeholder="RFC3339 timestamp" />
+        </div>
+      </section>
+      <section className="space-y-2.5 border-t border-panel-line pt-3">
+        <div className="flex items-center justify-between gap-3">
+          <label htmlFor={metadataId} className="field-label mb-0">Metadata JSON</label>
+          <button type="button" onClick={formatMetadata} className="btn-label">Format</button>
+        </div>
+        <JsonEditor id={metadataId} value={form.metadataText} onChange={(metadataText) => { setFormatError(''); onChange({ metadataText }); }} minHeight="100px" className="sqlite-query-textarea" />
+        {formatError ? <p role="alert" className="text-xs text-danger">{formatError}</p> : null}
+      </section>
+    </>
   );
 }
 
@@ -2376,7 +1792,7 @@ function FileCatalogDetail({ file, onClose, onEdit, onSoftDelete, onPurge }) {
             <summary className="cursor-pointer text-xs font-semibold text-slate-700">Metadata JSON</summary>
             <pre className="mt-3 max-h-56 overflow-auto rounded-lg bg-slate-950 p-3 font-mono text-xs text-slate-100">{pretty(file.metadata || {})}</pre>
           </details>
-          <div className="mt-4 rounded-lg bg-amber-50 p-3 text-xs leading-5 text-amber-800">Deleting here changes metadata only. Kokoa does not remove the underlying file bytes.</div>
+          <div className="mt-4 rounded-lg bg-amber-50 p-3 text-xs leading-5 text-amber-800">Deleting here changes metadata only. KDB does not remove the underlying file bytes.</div>
         </div>
         <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 bg-slate-50 px-5 py-4">
           <div className="flex flex-wrap gap-2">
@@ -2390,7 +1806,7 @@ function FileCatalogDetail({ file, onClose, onEdit, onSoftDelete, onPurge }) {
   );
 }
 
-function FileCatalogTable({ title = 'File Inventory', files, response, durationMs, onView, onPage, onPageSize }) {
+function FileCatalogTable({ title = 'File Inventory', files, response, durationMs, onView, onEdit, onPage, onPageSize }) {
   const pagination = response?.data?.pagination || {};
   const page = Number(pagination.page || 1);
   const perPage = Number(pagination.per_page || response?.data?.limit || 25);
@@ -2406,7 +1822,7 @@ function FileCatalogTable({ title = 'File Inventory', files, response, durationM
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <select value={perPage} onChange={(event) => onPageSize(event.target.value)} className="field-input w-24 text-xs">
+          <select aria-label="Files per page" value={perPage} onChange={(event) => onPageSize(Number(event.target.value))} className="field-input w-24 text-xs">
             {[10, 25, 50, 100, 200].map((item) => <option key={item} value={item}>{item}</option>)}
           </select>
           <button onClick={() => onPage(Math.max(1, page - 1))} disabled={page <= 1} className="btn-secondary disabled:opacity-50">Prev</button>
@@ -2416,11 +1832,11 @@ function FileCatalogTable({ title = 'File Inventory', files, response, durationM
       </div>
       <div className="data-browser-table-scroll p-4">
         {!files.length ? <EmptyCards message="No file metadata found for this query." /> : (
-          <table className="w-full min-w-[980px] border-separate border-spacing-0 text-sm">
+          <table className="file-catalog-table w-full min-w-[980px] border-separate border-spacing-0 text-sm">
             <thead>
               <tr>
                 {['#', 'File', 'Bucket', 'Owner', 'Backend', 'Size', 'Status', 'Uploaded', 'Actions'].map((key) => (
-                  <th key={key} className="sticky top-0 border-b border-slate-300 bg-slate-100 px-3 py-2 text-left text-xs font-semibold uppercase tracking-wide text-slate-600">{key}</th>
+                  <th key={key} scope="col" className="sticky top-0 border-b border-slate-300 bg-slate-100 px-3 py-2 text-left text-xs font-semibold uppercase tracking-wide text-slate-600">{key}</th>
                 ))}
               </tr>
             </thead>
@@ -2438,7 +1854,12 @@ function FileCatalogTable({ title = 'File Inventory', files, response, durationM
                   <td className="border-b border-slate-200 px-3 py-2 font-mono text-xs text-slate-700">{formatNumber(file.size_bytes || 0)}</td>
                   <td className="border-b border-slate-200 px-3 py-2"><FileStatusPill status={file.status} /></td>
                   <td className="border-b border-slate-200 px-3 py-2 text-xs text-slate-700">{formatTimestamp(file.uploaded_at)}</td>
-                  <td className="border-b border-slate-200 px-3 py-2"><button onClick={() => onView(file)} className="btn-label-secondary">View</button></td>
+                  <td className="border-b border-slate-200 px-3 py-2">
+                    <div className="flex gap-2">
+                      <button type="button" onClick={() => onView(file)} className="btn-label-secondary">View</button>
+                      <button type="button" onClick={() => onEdit(file)} className="btn-label">Edit</button>
+                    </div>
+                  </td>
                 </tr>
               ))}
             </tbody>
@@ -2459,15 +1880,8 @@ function FileStatusPill({ status }) {
   return <span className={`rounded-full px-2 py-1 text-[11px] font-semibold ${tone}`}>{value}</span>;
 }
 
-function buildFileRequest(db, mode, form, query) {
-  if (mode === 'files' || mode === 'query') return buildFileListRequest(db, query);
-  const operation = mode === 'update' ? 'file_update' : 'file_create';
-  return { db, operation, payload: buildFileMetadataPayload(form, operation) };
-}
-
-function emptyFileForm(action = 'create') {
+function emptyFileForm() {
   return {
-    action,
     id: '',
     bucket: 'default',
     storage_backend: 's3',
@@ -2481,8 +1895,7 @@ function emptyFileForm(action = 'create') {
     owner_id: '',
     uploaded_at: '',
     expires_at: '',
-    metadataText: '{}',
-    purge: false
+    metadataText: '{}'
   };
 }
 
@@ -2499,15 +1912,14 @@ function buildFileListRequest(db, query) {
       storage_backend: query.storage_backend,
       content_type: query.content_type,
       file_category: query.category,
+      sort: query.sort,
       page: parseOptionalInt(query.page) || 1,
       per_page: parseOptionalInt(query.perPage) || 25
     })
   };
 }
 
-function buildFileMetadataPayload(form, operation) {
-  const [metadata, error] = tryParseJson(form.metadataText || '{}');
-  if (error) return { __invalid_metadata_json: error.message };
+function buildFileMetadataPayload(form, metadata) {
   return cleanPayload({
     id: form.id,
     bucket: form.bucket,
@@ -2522,224 +1934,177 @@ function buildFileMetadataPayload(form, operation) {
     owner_id: form.owner_id,
     uploaded_at: form.uploaded_at,
     expires_at: form.expires_at,
-    metadata,
-    purge: operation === 'file_delete' ? form.purge : undefined
+    metadata
   });
 }
 
-function DatastoreQueryWizard({ namespace, namespaces, form, open, onToggle, onNamespace, onChange, onApply, onRun }) {
-  const [filterMode, setFilterMode] = useState('builder');
+function buildDocumentQueryRequest(db, namespace, form) {
+  const [filter, error] = tryParseJson(form.filterText || '{}');
+  if (error) return { error: `Invalid filter JSON: ${error.message}` };
+  if (!filter || typeof filter !== 'object' || Array.isArray(filter)) return { error: 'Filter must be a JSON object.' };
+  return {
+    request: {
+      db,
+      operation: 'query',
+      namespace,
+      payload: cleanPayload({
+        filter,
+        search: userFormValue(form.search),
+        sort: form.sort.trim() || '_created_at desc',
+        page: Math.max(1, parseOptionalInt(form.page) || 1),
+        per_page: Math.max(1, parseOptionalInt(form.perPage) || 25),
+        _user_id: userFormValue(form.userId),
+        attach_users: form.attachUsers || undefined,
+        attach_user_fields: form.attachUsers ? splitCsv(form.attachUserFields) : undefined,
+        include_system_timestamps: true,
+        include_metadata: true
+      })
+    }
+  };
+}
+
+function DatastoreQueryFields({ form, onChange }) {
+  const filterId = useId();
+  const [filterMode, setFilterMode] = useState(() => form.filterText === '{}' ? 'builder' : 'json');
   const [rules, setRules] = useState([]);
   const [draft, setDraft] = useState({ field: '', op: '=', value: '' });
+  const builderFilter = pretty(compileFilterRules(rules));
+  const builderIsCurrent = form.filterText === builderFilter;
+  const shownRules = builderIsCurrent ? rules : [];
+
+  function saveRules(next) {
+    setRules(next);
+    onChange({ filterText: pretty(compileFilterRules(next)), page: '1' });
+  }
 
   function addRule() {
-    const field = String(draft.field || '').trim();
+    const field = draft.field.trim();
     if (!field) return;
-    const nextRules = [...rules, {
-      id: `${Date.now()}-${Math.random().toString(16).slice(2)}`,
-      field,
-      op: draft.op || '=',
-      value: draft.value
-    }];
-    setRules(nextRules);
-    setDraft((prev) => ({ ...prev, field: '', value: '' }));
-    onChange({ filterText: pretty(compileFilterRules(nextRules)) });
-  }
-
-  function removeRule(id) {
-    const nextRules = rules.filter((rule) => rule.id !== id);
-    setRules(nextRules);
-    onChange({ filterText: pretty(compileFilterRules(nextRules)) });
-  }
-
-  function clearRules() {
-    setRules([]);
-    onChange({ filterText: '{}' });
+    saveRules([...shownRules, { ...draft, field, id: `${Date.now()}-${Math.random().toString(16).slice(2)}` }]);
+    setDraft((current) => ({ ...current, field: '', value: '' }));
   }
 
   return (
-    <section className="panel">
-      <button type="button" onClick={onToggle} className="flex w-full items-center justify-between border-b border-slate-200 px-4 py-3 text-left">
-        <div>
-          <h3 className="text-sm font-semibold text-slate-950">Query Wizard</h3>
-          <p className="text-xs text-slate-500">Build a namespace query with optional FTS5 search, filters, sorting, and pagination.</p>
-        </div>
-        <span className="text-xs font-semibold text-slate-500">{open ? 'Hide' : 'Show'}</span>
-      </button>
+    <div className="sqlite-query-builder space-y-3">
+      <div className="workspace-query-fields">
+        <Field label="Search (FTS5)" value={form.search} onChange={(search) => onChange({ search, page: '1' })} placeholder="Word, phrase, or prefix" />
+        <Field label="Sort" value={form.sort} onChange={(sort) => onChange({ sort })} placeholder="_created_at desc, name asc" />
+        <Field label="Page" type="number" value={form.page} onChange={(page) => onChange({ page })} placeholder="1" />
+        <Field label="Per Page" type="number" value={form.perPage} onChange={(perPage) => onChange({ perPage })} placeholder="25" />
+        <Field label="_user_id" value={form.userId} onChange={(userId) => onChange({ userId, page: '1' })} placeholder="Optional identity user ID" />
+        <div className="flex items-end"><CheckboxField label="Attach Users" checked={form.attachUsers} onChange={(attachUsers) => onChange({ attachUsers })} /></div>
+        {form.attachUsers ? <Field label="Attach User Fields" value={form.attachUserFields} onChange={(attachUserFields) => onChange({ attachUserFields })} placeholder="id, first_name, last_name, profile_photo" className="sm:col-span-2" /> : null}
+      </div>
 
-      {open ? (
-        <div className="space-y-4 p-4">
-          <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-[220px_minmax(0,1.2fr)_minmax(0,1fr)_90px_100px]">
-            <label className="block">
-              <span className="field-label">Namespace</span>
-              <select value={namespace || ''} onChange={(event) => onNamespace(event.target.value)} className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm outline-none focus:border-primary focus:ring-2 focus:ring-primary/20">
-                {!namespace ? <option value="">Select a namespace</option> : null}
-                {namespaces.map(namespaceLabel).filter(Boolean).map((name) => <option key={name} value={name}>{name}</option>)}
-              </select>
-            </label>
-            <Field label="Search (FTS5)" value={form.search || ''} onChange={(value) => onChange({ search: value, page: '1' })} placeholder="login OR session, exact phrase, prefix*" />
-            <Field label="Sort" value={form.sort} onChange={(value) => onChange({ sort: value })} placeholder="_created_at desc, name asc" />
-            <Field label="Page" value={form.page} onChange={(value) => onChange({ page: value })} placeholder="1" />
-            <Field label="Per Page" value={form.perPage} onChange={(value) => onChange({ perPage: value })} placeholder="25" />
-          </div>
-
-          <div className="grid gap-3 md:grid-cols-[minmax(0,1fr)_180px_minmax(0,1.4fr)]">
-            <Field label="_user_id" value={form.userId || ''} onChange={(value) => onChange({ userId: value })} placeholder="optional identity user id" />
-            <CheckboxField label="Attach Users" checked={!!form.attachUsers} onChange={(value) => onChange({ attachUsers: value })} />
-            <Field label="Attach User Fields" value={form.attachUserFields || ''} onChange={(value) => onChange({ attachUserFields: value })} placeholder="id, first_name, last_name, profile_photo" />
-          </div>
-
-          <div className="rounded-md border border-slate-200 bg-slate-50/70">
-            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-3 py-2">
-              <div>
-                <div className="field-label">Filter</div>
-                <p className="text-[11px] text-slate-500">Builder rules compile into JQL. Use JSON for advanced filters.</p>
-              </div>
-              <div className="flex rounded-lg border border-slate-200 bg-white p-1">
-                <button type="button" onClick={() => setFilterMode('builder')} className={`btn-tab ${filterMode === 'builder' ? 'btn-tab-active' : 'btn-tab-idle'}`}>Builder</button>
-                <button type="button" onClick={() => setFilterMode('json')} className={`btn-tab ${filterMode === 'json' ? 'btn-tab-active' : 'btn-tab-idle'}`}>JSON</button>
-              </div>
-            </div>
-
-            {filterMode === 'builder' ? (
-              <div className="space-y-3 p-3">
-                <div className="grid gap-3 lg:grid-cols-[minmax(0,1fr)_140px_minmax(0,1fr)_auto]">
-                  <Field label="Field" value={draft.field} onChange={(value) => setDraft((prev) => ({ ...prev, field: value }))} placeholder="email, profile.age, tags[]" />
-                  <label className="block">
-                    <span className="field-label">Operator</span>
-                    <select value={draft.op} onChange={(event) => setDraft((prev) => ({ ...prev, op: event.target.value }))} className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm outline-none focus:border-primary focus:ring-2 focus:ring-primary/20">
-                      {filterOperators.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}
-                    </select>
-                  </label>
-                  <Field label="Value" value={draft.value} onChange={(value) => setDraft((prev) => ({ ...prev, value }))} placeholder='"active", 10, true, ["a","b"]' />
-                  <div className="flex items-end">
-                    <button type="button" onClick={addRule} className="btn-primary w-full">Add Rule</button>
-                  </div>
-                </div>
-
-                {rules.length ? (
-                  <div className="space-y-2">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="text-xs font-semibold text-slate-600">Implicit AND rules</span>
-                      <button type="button" onClick={clearRules} className="btn-panel-menu">Clear Rules</button>
-                    </div>
-                    <div className="flex flex-wrap gap-2">
-                      {rules.map((rule) => (
-                        <span key={rule.id} className="inline-flex max-w-full items-center gap-2 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs">
-                          <span className="truncate font-mono font-semibold text-slate-900">{rule.field}</span>
-                          <span className="text-slate-500">{rule.op}</span>
-                          <span className="max-w-[180px] truncate font-mono text-slate-600">{rule.value || 'null'}</span>
-                          <button type="button" onClick={() => removeRule(rule.id)} className="rounded px-1 font-bold text-slate-400 hover:bg-rose-50 hover:text-rose-700">X</button>
-                        </span>
-                      ))}
-                    </div>
-                  </div>
-                ) : (
-                  <div className="rounded-lg border border-dashed border-slate-300 bg-white px-3 py-3 text-xs text-slate-500">No builder rules yet. Add a rule or switch to JSON for a hand-written filter.</div>
-                )}
-              </div>
-            ) : (
-              <div className="p-3">
-                <JsonEditor value={form.filterText} onChange={(value) => onChange({ filterText: value })} minHeight="132px" />
-              </div>
-            )}
-          </div>
-
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex flex-wrap gap-2 text-xs text-slate-500">
-              <span className="rounded-md border border-slate-200 bg-slate-50 px-2 py-1 font-mono">filter</span>
-              <span className="rounded-md border border-slate-200 bg-slate-50 px-2 py-1 font-mono">search (optional)</span>
-              <span className="rounded-md border border-slate-200 bg-slate-50 px-2 py-1 font-mono">sort</span>
-              <span className="rounded-md border border-slate-200 bg-slate-50 px-2 py-1 font-mono">page/per_page</span>
-            </div>
-            <div className="flex flex-wrap gap-2">
-              <button type="button" onClick={onApply} disabled={!namespace} className="btn-secondary">Apply To Request</button>
-              <button type="button" onClick={onRun} disabled={!namespace} className="btn-primary">Run Query</button>
-            </div>
+      <div className="space-y-2.5 border-t border-panel-line pt-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h5 className="field-label mb-0">Filter</h5>
+          <div className="flex gap-1" aria-label="Filter editor mode">
+            <button type="button" onClick={() => setFilterMode('builder')} aria-pressed={filterMode === 'builder'} className={filterMode === 'builder' ? 'btn-primary' : 'btn-secondary'}>Builder</button>
+            <button type="button" onClick={() => setFilterMode('json')} aria-pressed={filterMode === 'json'} className={filterMode === 'json' ? 'btn-primary' : 'btn-secondary'}>JSON</button>
           </div>
         </div>
-      ) : null}
-    </section>
+        {filterMode === 'builder' ? (
+          <>
+            <div className="workspace-query-fields" onKeyDown={(event) => {
+              if (event.key === 'Enter' && event.target.tagName === 'INPUT') {
+                event.preventDefault();
+                addRule();
+              }
+            }}>
+              <Field label="Field" value={draft.field} onChange={(field) => setDraft((current) => ({ ...current, field }))} placeholder="email, profile.age, tags[]" />
+              <label className="block">
+                <span className="field-label">Operator</span>
+                <select value={draft.op} onChange={(event) => setDraft((current) => ({ ...current, op: event.target.value }))} className="field-input">
+                  {filterOperators.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}
+                </select>
+              </label>
+              <Field label="Value" value={draft.value} onChange={(value) => setDraft((current) => ({ ...current, value }))} placeholder='"active", 10, true, ["a","b"]' />
+              <div className="flex items-end">
+                <button type="button" onClick={addRule} disabled={!draft.field.trim()} className="btn-secondary">{!builderIsCurrent && form.filterText !== '{}' ? 'Replace Filter' : 'Add Rule'}</button>
+              </div>
+            </div>
+            {shownRules.length ? (
+              <div className="flex flex-wrap items-center gap-2">
+                {shownRules.map((rule) => (
+                  <span key={rule.id} className="inline-flex max-w-full items-center gap-2 rounded border border-panel-line bg-white px-2 py-1 font-mono text-xs">
+                    <span className="truncate font-semibold">{rule.field} {rule.op} {rule.value || 'null'}</span>
+                    <button type="button" onClick={() => saveRules(rules.filter((item) => item.id !== rule.id))} aria-label={`Remove rule for ${rule.field}`} className="btn-label-secondary">X</button>
+                  </span>
+                ))}
+                <button type="button" onClick={() => saveRules([])} className="btn-label-secondary">Clear Rules</button>
+              </div>
+            ) : null}
+          </>
+        ) : (
+          <div>
+            <label className="sr-only" htmlFor={filterId}>Filter JSON</label>
+            <JsonEditor id={filterId} value={form.filterText} onChange={(filterText) => onChange({ filterText, page: '1' })} minHeight="80px" className="sqlite-query-textarea" />
+          </div>
+        )}
+      </div>
+    </div>
   );
 }
 
 function QueryConsole({
-  activeDb,
-  namespace = '',
-  operation,
   requestText,
+  requestFormat,
   response,
   responseDurationMs,
   requestOpen,
-  presetOpen,
   historyOpen,
   requestHistory,
   onToggleRequest,
-  onTogglePreset,
   onToggleHistory,
-  onOperation,
-  onRequestText,
+  onRequestChange,
   onFormat,
-  onCopyRequest,
   onCopyCurl,
   onRun,
   onUseHistory,
-  onClearHistory,
-  title = 'Query',
-  description = 'POST /gateway',
-  showPreset = true,
-  showNamespace = true,
-  showResponse = true
+  onClearHistory
 }) {
-  return (
-    <>
-      <section className="panel">
-        <button onClick={onToggleRequest} className="flex w-full items-center justify-between border-b border-slate-200 px-4 py-3 text-left">
-          <div>
-            <h3 className="text-sm font-semibold text-slate-950">{title}</h3>
-            <p className="text-xs text-slate-500">{description}</p>
-          </div>
-          <span className="text-xs font-semibold text-slate-500">{requestOpen ? 'Hide' : 'Show'}</span>
-        </button>
-        {requestOpen ? (
-          <>
-            <div className="flex flex-col gap-3 border-b border-slate-200 px-4 py-3 lg:flex-row lg:items-center lg:justify-between">
-              <div className="text-xs text-slate-500">Run database-scoped gateway operations against the selected datastore.</div>
-              <div className="flex flex-wrap gap-2">
-                {showPreset ? <button onClick={onTogglePreset} className="btn-panel-menu">{presetOpen ? 'Hide Preset' : 'Show Preset'}</button> : null}
-                <button onClick={onFormat} className="btn-panel-menu">Format</button>
-                <button onClick={onCopyRequest} className="btn-panel-menu">Copy</button>
-                <button onClick={onCopyCurl} className="btn-panel-menu">Copy cURL</button>
-                <button onClick={onToggleHistory} className="btn-panel-menu">History</button>
-                <button onClick={onRun} className="btn-panel-menu-primary">Send</button>
-              </div>
-            </div>
-            {historyOpen ? (
-              <RequestHistory
-                items={requestHistory}
-                onUse={onUseHistory}
-                onClear={onClearHistory}
-              />
-            ) : null}
-            {showPreset && presetOpen ? (
-              <div className={`grid gap-4 border-b border-slate-200 px-4 py-4 ${showNamespace ? 'lg:grid-cols-[1fr_1fr_220px]' : 'lg:grid-cols-[1fr_220px]'}`}>
-                <Field label="DB" value={activeDb} onChange={() => {}} placeholder="projects/db01.main" readOnly />
-                {showNamespace ? <Field label="Namespace" value={namespace} onChange={() => {}} placeholder="users" readOnly /> : null}
-                <label className="block">
-                  <span className="mb-1 block text-xs font-semibold uppercase tracking-wide text-slate-500">Preset</span>
-                  <select value={operation} onChange={(e) => onOperation(e.target.value)} className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm outline-none focus:border-primary focus:ring-2 focus:ring-primary/20">
-                    {operations.map((item) => <option key={item} value={item}>{item}</option>)}
-                  </select>
-                </label>
-              </div>
-            ) : null}
-            <div className="p-4"><JsonEditor value={requestText} onChange={onRequestText} minHeight="300px" /></div>
-          </>
-        ) : null}
-      </section>
+  const requestId = useId();
+  const historyId = useId();
 
-      {showResponse ? <ResponsePanel data={response} durationMs={responseDurationMs} /> : null}
-    </>
+  return (
+    <section aria-label="Query workspace" className="gateway-query-workspace">
+      <header className="gateway-query-toolbar">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <KokoaIcon name="query" className="h-4 w-4 text-primary-deep" />
+          <h2 className="text-sm font-bold text-ink">Query</h2>
+          <code className="rounded border border-panel-line bg-surface px-1.5 py-0.5 text-xs text-muted">POST /gateway</code>
+        </div>
+        <div className="flex flex-wrap gap-2">
+          <button type="button" onClick={onToggleRequest} aria-expanded={requestOpen} aria-controls={requestId} className="btn-secondary">{requestOpen ? 'Hide Request' : 'Show Request'}</button>
+          <button type="button" onClick={onToggleHistory} aria-expanded={historyOpen} aria-controls={historyId} className={historyOpen ? 'btn-primary' : 'btn-secondary'}>History</button>
+          <button type="button" onClick={onRun} className="btn-primary">Send</button>
+        </div>
+      </header>
+      <div id={historyId} hidden={!historyOpen}>
+        {historyOpen ? <RequestHistory items={requestHistory} onUse={onUseHistory} onClear={onClearHistory} /> : null}
+      </div>
+      <div id={requestId} hidden={!requestOpen}>
+        {requestOpen ? (
+          <div className="gateway-query-request">
+            <StructuredEditor
+              label="Request"
+              description="Requests use the active database and are always sent as JSON."
+              format={requestFormat}
+              value={requestText}
+              onChange={onRequestChange}
+              actions={(
+                <>
+                  <button type="button" onClick={onFormat} className="btn-secondary">Format</button>
+                  <button type="button" onClick={onCopyCurl} className="btn-secondary">Copy cURL</button>
+                </>
+              )}
+            />
+          </div>
+        ) : null}
+      </div>
+      <ResponsePanel data={response} durationMs={responseDurationMs} workspace />
+    </section>
   );
 }
 
@@ -2748,15 +2113,15 @@ function RequestHistory({ items, onUse, onClear }) {
     <div className="border-b border-slate-200 bg-slate-50 px-4 py-3">
       <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
         <div>
-          <h4 className="text-xs font-semibold uppercase tracking-wide text-slate-600">Recent requests</h4>
+          <h4 className="text-xs font-semibold uppercase tracking-wide text-slate-600">Recent Requests</h4>
           <p className="text-xs text-slate-500">Stored in this browser so you can quickly rerun common admin requests.</p>
         </div>
-        {items.length ? <button onClick={onClear} className="rounded-md border border-slate-300 bg-white px-2 py-1 text-xs font-semibold text-slate-600 hover:border-rose-400 hover:text-rose-700">Clear</button> : null}
+        {items.length ? <button type="button" onClick={onClear} className="btn-secondary">Clear</button> : null}
       </div>
       {items.length ? (
         <div className="flex gap-2 overflow-auto pb-1">
           {items.map((item) => (
-            <button key={item.id} onClick={() => onUse(item)} className="min-w-[220px] rounded-lg border border-slate-200 bg-white px-3 py-2 text-left transition hover:border-primary/50 hover:bg-primary-soft">
+            <button key={item.id} type="button" onClick={() => onUse(item)} className="w-52 shrink-0 rounded-md border border-panel-line bg-white px-3 py-2 text-left transition hover:border-primary/50 hover:bg-primary-soft">
               <div className="truncate font-mono text-xs font-semibold text-slate-950">{item.operation}{item.namespace ? ` · ${item.namespace}` : ''}</div>
               <div className="mt-1 truncate text-[11px] text-slate-500">{formatTimestamp(item.at)}</div>
             </button>
@@ -2767,7 +2132,7 @@ function RequestHistory({ items, onUse, onClear }) {
   );
 }
 
-function DocumentsPanel({ rows, response, durationMs, sort, namespace, requestText, page, pageSize, selectedIds, onSelectedIds, onPage, onPageSize, onSort, onRefresh, onReset, onView, onBatch, preferences, onSavePreferences }) {
+function DocumentsPanel({ rows, response, durationMs, sort, namespace, requestText, page, pageSize, selectedIds, onSelectedIds, onPage, onPageSize, onSort, onReset, onView, onEdit, onBatch, preferences, onSavePreferences }) {
   const [tablePreferences, setTablePreferences] = useState(() => normalizeDocumentTablePreferences(preferences));
   const [columnsOpen, setColumnsOpen] = useState(false);
   const [jsonOpen, setJsonOpen] = useState(false);
@@ -2850,7 +2215,6 @@ function DocumentsPanel({ rows, response, durationMs, sort, namespace, requestTe
         </div>
         <div className="flex flex-wrap items-center justify-end gap-2">
           <div className="document-table-control-group">
-            <button onClick={onRefresh} disabled={!response} className="document-table-control">Refresh</button>
             <button onClick={onReset} disabled={!namespace} className="document-table-control">Reset</button>
           </div>
           <div className="document-table-control-group">
@@ -2862,13 +2226,13 @@ function DocumentsPanel({ rows, response, durationMs, sort, namespace, requestTe
             <button onClick={() => setJsonOpen((value) => !value)} disabled={!response} className={`document-table-control ${jsonOpen ? 'document-table-control-active' : ''}`}>JSON</button>
             <button onClick={copyResponseJson} disabled={!response} className="document-table-control">Copy</button>
           </div>
-          <select onChange={(e) => e.target.value ? onBatch(e.target.value) : null} value="" disabled={!selectedIds.length} className="document-table-select">
+          <select aria-label="Bulk Actions" onChange={(e) => e.target.value ? onBatch(e.target.value) : null} value="" disabled={!selectedIds.length} className="document-table-select">
             <option value="">{selectedIds.length ? `${selectedIds.length} selected` : 'Bulk Actions'}</option>
             <option value="delete">Delete selected</option>
             <option value="set_ttl">Set TTL</option>
             <option value="purge">Purge selected</option>
           </select>
-          <select value={pageSize} onChange={(e) => onPageSize(Number(e.target.value))} className="document-table-select">
+          <select aria-label="Documents per page" value={pageSize} onChange={(e) => onPageSize(Number(e.target.value))} className="document-table-select">
             {[10, 25, 50, 100, 250].map((size) => <option key={size} value={size}>{size} rows</option>)}
           </select>
         </div>
@@ -2928,7 +2292,7 @@ function DocumentsPanel({ rows, response, durationMs, sort, namespace, requestTe
                   <SortHeader label="_id" active={sortKey === '_id'} dir={sortDir} onClick={() => onSort('_id')} />
                 </th>
                 {scrollKeys.map((key) => <th key={key} className="document-table-head document-table-head-scroll"><SortHeader label={key} active={sortKey === key} dir={sortDir} onClick={() => onSort(key)} /></th>)}
-                <th className="document-table-head document-table-head-actions">Action</th>
+                <th className="document-table-head document-table-head-actions">Actions</th>
               </tr>
             </thead>
             <tbody>
@@ -2949,7 +2313,8 @@ function DocumentsPanel({ rows, response, durationMs, sort, namespace, requestTe
                     ))}
                     <td className="document-table-cell document-table-cell-actions">
                       <div className="flex flex-nowrap justify-end gap-2">
-                        <button onClick={() => onView(row)} className="document-table-view-button">View</button>
+                        <button type="button" onClick={() => onView(row)} className="btn-label-secondary">View</button>
+                        <button type="button" onClick={() => onEdit(row)} disabled={!id} className="btn-label">Edit</button>
                       </div>
                     </td>
                   </tr>
@@ -3117,496 +2482,118 @@ function SortHeader({ label, active, dir, onClick }) {
   );
 }
 
-function EntryModal({ modal, namespaces = [], onChange, onClose, onSubmit }) {
-  const title = modal.mode === 'create' ? 'Create Entry' : modal.mode === 'edit' ? 'Edit Entry' : modal.mode === 'delete' ? 'Delete Entry' : 'View Entry';
-  const readonly = modal.mode === 'view' || modal.mode === 'delete';
-  const namespaceReadOnly = modal.mode !== 'create' || !modal.useCustomNamespace;
-  const canSwitchEditor = modal.mode === 'create' || modal.mode === 'edit';
-  const editorMode = canSwitchEditor ? (modal.editorMode || 'json') : 'json';
-  const namespaceOptions = [...new Set([
-    ...namespaces.map(namespaceLabel).filter(Boolean),
-    modal.originalNamespace,
-    !modal.useCustomNamespace ? modal.namespace : ''
-  ].filter(Boolean))].sort((a, b) => a.localeCompare(b));
+function EntryModal({ modal, onChange, onClose, onSubmit }) {
+  const deleting = modal.mode === 'delete';
+  const title = deleting ? 'Delete Entry' : 'Add Entry';
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 p-4">
-      <div className="max-h-[94vh] w-full max-w-6xl overflow-auto rounded-md border border-slate-300 bg-white shadow-2xl">
-        <div className="sticky top-0 z-30 flex flex-wrap items-start justify-between gap-3 border-b border-slate-200 bg-white px-5 py-4">
-          <div>
-            <h3 className="text-lg font-semibold text-slate-950">{title}</h3>
-            <p className="mt-1 text-sm text-slate-600">Configure record metadata, then build the document visually or edit its JSON directly.</p>
-          </div>
-          <button type="button" onClick={onClose} className="modal-close" aria-label={`Close ${title}`} title="Close"><span aria-hidden="true">&times;</span></button>
-        </div>
-
-        <section className="border-b border-slate-200 bg-slate-50 px-5 py-4">
-          <div className="mb-3">
-            <h4 className="text-sm font-semibold text-slate-900">Entry Settings</h4>
-            <p className="mt-0.5 text-xs text-slate-500">These options control where and how the document is stored. They are not written into the JSON body.</p>
-          </div>
-          <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
-            {modal.mode === 'edit' ? (
-              <label className="block">
-                <span className="field-label">Destination Namespace</span>
-                <select
-                  value={modal.useCustomNamespace ? '__new_namespace__' : modal.namespace || modal.originalNamespace || ''}
-                  onChange={(event) => {
-                    const value = event.target.value;
-                    onChange(value === '__new_namespace__'
-                      ? { useCustomNamespace: true, namespace: '' }
-                      : { useCustomNamespace: false, namespace: value });
-                  }}
-                  className="field-input"
-                >
-                  {namespaceOptions.map((item) => <option key={item} value={item}>{item}</option>)}
-                  <option value="__new_namespace__">Create New Namespace...</option>
-                </select>
-                <span className="mt-1 block text-xs text-slate-500">Current: <code>{modal.originalNamespace || 'unknown'}</code></span>
-              </label>
-            ) : (
-              <Field label="Namespace" value={modal.namespace || ''} onChange={(v) => onChange({ namespace: v })} placeholder="users, products, events..." readOnly={namespaceReadOnly} />
-            )}
-            {modal.mode === 'edit' && modal.useCustomNamespace ? (
-              <Field label="New Namespace" value={modal.namespace || ''} onChange={(namespace) => onChange({ namespace })} placeholder="users_archive, tenant/new..." />
-            ) : null}
-            {modal.mode === 'create' && modal.defaultNamespace ? (
-              <CheckboxField
-                label="Use Different Namespace"
-                checked={modal.useCustomNamespace}
-                onChange={(v) => onChange({
-                  useCustomNamespace: v,
-                  namespace: v ? modal.namespace : modal.defaultNamespace
-                })}
-              />
-            ) : null}
-            {modal.mode === 'delete' || modal.mode === 'edit' || modal.mode === 'view' ? <Field label="ID" value={modal.id || ''} onChange={(v) => onChange({ id: v })} placeholder="document id" readOnly={modal.mode !== 'delete'} /> : null}
-            {modal.mode !== 'delete' ? (<Field label="_user_id" value={modal.userId || ''} onChange={(v) => onChange({ userId: v })} placeholder="optional identity user id" readOnly={modal.mode === 'view'} />) : null}
-            {modal.mode === 'create' ? <Field label="TTL Seconds" value={modal.ttlSeconds} onChange={(v) => onChange({ ttlSeconds: v })} placeholder="optional" /> : null}
-            {modal.mode === 'create' ? (
+    <WorkspaceDialog
+      icon="data"
+      title={title}
+      subtitle={deleting ? 'Delete archives the entry unless you select Purge.' : 'Choose a namespace and enter the document in YAML or JSON.'}
+      submitLabel={modal.dryRun ? 'Run Preview' : title}
+      busyLabel={modal.dryRun ? 'Running...' : deleting ? 'Deleting...' : 'Saving...'}
+      onClose={onClose}
+      onSubmit={onSubmit}
+      canSubmit={!!modal.namespace?.trim() && (!deleting || !!modal.id?.trim())}
+      destructive={deleting && !modal.dryRun}
+      wide={!deleting}
+    >
+      <section className="space-y-2.5">
+        <h4 className="field-label">Entry Settings</h4>
+        <div className="sqlite-row-fields">
+          <Field label="Namespace" value={modal.namespace || ''} onChange={(namespace) => onChange({ namespace })} placeholder="users, products, events..." readOnly={deleting || !modal.useCustomNamespace} />
+          {deleting ? (
+            <>
+              <Field label="Document ID" value={modal.id || ''} onChange={(id) => onChange({ id })} placeholder="Document ID" />
+              <Field label="TTL Seconds" value={modal.ttlSeconds} onChange={(ttlSeconds) => onChange({ ttlSeconds })} placeholder="Archive TTL" />
+              <Field label="Max Docs" value={modal.maxDocs} onChange={(maxDocs) => onChange({ maxDocs })} placeholder="1" />
+              <CheckboxField label="Purge Hard Delete" checked={modal.purge} onChange={(purge) => onChange({ purge })} />
+            </>
+          ) : (
+            <>
+              {modal.defaultNamespace ? (
+                <CheckboxField
+                  label="Use Different Namespace"
+                  checked={modal.useCustomNamespace}
+                  onChange={(useCustomNamespace) => onChange({ useCustomNamespace, namespace: useCustomNamespace ? modal.namespace : modal.defaultNamespace })}
+                />
+              ) : null}
+              <Field label="_user_id" value={modal.userId || ''} onChange={(userId) => onChange({ userId })} placeholder="Optional identity user ID" />
+              <Field label="TTL Seconds" value={modal.ttlSeconds} onChange={(ttlSeconds) => onChange({ ttlSeconds })} placeholder="Optional" />
               <label className="block">
                 <span className="field-label">Expiry Behavior</span>
-                <select value={modal.expiryBehavior} onChange={(e) => onChange({ expiryBehavior: e.target.value })} className="field-input">
+                <select value={modal.expiryBehavior} onChange={(event) => onChange({ expiryBehavior: event.target.value })} className="field-input">
                   <option value="archive">Archive</option>
                   <option value="delete">Delete</option>
                 </select>
               </label>
-            ) : null}
-            {modal.mode === 'create' ? <Field label="Unique Fields" value={modal.uniqueFields} onChange={(v) => onChange({ uniqueFields: v })} placeholder="email, profile.account_id" /> : null}
-            {modal.mode === 'create' ? (
+              <Field label="Unique Fields" value={modal.uniqueFields} onChange={(uniqueFields) => onChange({ uniqueFields })} placeholder="email, profile.account_id" />
               <label className="block">
                 <span className="field-label">On Conflict</span>
-                <select value={modal.onConflict} onChange={(e) => onChange({ onConflict: e.target.value })} className="field-input">
+                <select value={modal.onConflict} onChange={(event) => onChange({ onConflict: event.target.value })} className="field-input">
                   <option value="">Default</option>
                   <option value="skip">Skip</option>
                   <option value="error">Error</option>
                 </select>
               </label>
-            ) : null}
-            {modal.mode === 'edit' ? <Field label="Max Docs" value={modal.maxDocs} onChange={(v) => onChange({ maxDocs: v })} placeholder="1" /> : null}
-            {modal.mode === 'delete' ? <Field label="TTL Seconds" value={modal.ttlSeconds} onChange={(v) => onChange({ ttlSeconds: v })} placeholder="archive ttl" /> : null}
-            {modal.mode === 'delete' ? <Field label="Max Docs" value={modal.maxDocs} onChange={(v) => onChange({ maxDocs: v })} placeholder="1" /> : null}
-            {modal.mode === 'edit' ? <CheckboxField label="Replace Document" checked={modal.replace} onChange={(v) => onChange({ replace: v })} /> : null}
-            {modal.mode === 'delete' ? <CheckboxField label="Purge Hard Delete" checked={modal.purge} onChange={(v) => onChange({ purge: v })} /> : null}
-            {modal.mode !== 'view' ? <CheckboxField label="Dry Run" checked={modal.dryRun} onChange={(v) => onChange({ dryRun: v })} /> : null}
-          </div>
-        </section>
-
-        {modal.mode !== 'delete' ? (
-          <div className="border-t border-slate-200 px-5 py-5">
-            <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <div className="text-xs font-semibold uppercase tracking-wide text-slate-500">Document Data</div>
-                {canSwitchEditor ? <p className="mt-1 text-xs text-slate-500">Use fields for guided editing or JSON for full control over nested data.</p> : null}
-              </div>
-              {canSwitchEditor ? (
-                <div className="flex gap-1 rounded-lg bg-slate-100 p-1" aria-label="Document editor mode">
-                  <button type="button" onClick={() => onChange({ editorMode: 'ui', editorError: '' })} className={`btn-tab ${editorMode === 'ui' ? 'btn-tab-active' : 'btn-tab-idle'}`}>UI Mode</button>
-                  <button type="button" onClick={() => onChange({ editorMode: 'json', editorError: '' })} className={`btn-tab ${editorMode === 'json' ? 'btn-tab-active' : 'btn-tab-idle'}`}>JSON Mode</button>
-                </div>
-              ) : null}
-            </div>
-            {editorMode === 'ui' ? (
-              <DocumentUiEditor
-                key={`${modal.mode}:${modal.id || 'new'}:${modal.namespace || ''}`}
-                value={modal.dataText}
-                onChange={(v) => onChange({ dataText: v })}
-                onError={(editorError) => onChange({ editorError })}
-                lockedKeys={modal.mode === 'edit' ? ['_id'] : []}
-              />
-            ) : (
-              <JsonEditor value={modal.dataText} onChange={(v) => onChange({ dataText: v, editorError: '' })} minHeight="300px" readOnly={readonly} />
-            )}
-          </div>
-        ) : null}
-
-        <div className="sticky bottom-0 z-30 flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 bg-white px-5 py-4">
-          <div className={`text-xs ${modal.editorError ? 'font-semibold text-rose-700' : 'text-slate-500'}`}>
-            {modal.editorError || (modal.mode === 'delete' ? 'Review the deletion options before continuing.' : 'Changes are validated before submission.')}
-          </div>
-          <div className="flex flex-wrap justify-end gap-2">
-          <button onClick={onClose} className="btn-secondary">Cancel</button>
-          {modal.mode !== 'view' ? <button onClick={onSubmit} className={modal.mode === 'delete' ? 'btn-danger' : 'btn-primary'}>{modal.mode === 'delete' ? 'Delete Entry' : 'Submit'}</button> : null}
-          </div>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-function RowDrawer({ row, namespaceFallback, onClose, onEdit, onDelete, onCopyId, onCopyJson, onSetTtl, onLifecycle, onUpdateMetadata }) {
-  const [viewMode, setViewMode] = useState('json');
-  const [detailTab, setDetailTab] = useState('document');
-  const [metadataMode, setMetadataMode] = useState('view');
-  const [metadataText, setMetadataText] = useState(() => pretty(row?._metadata || {}));
-  const [metadataError, setMetadataError] = useState('');
-  const [metadataSaving, setMetadataSaving] = useState(false);
-  const id = documentId(row);
-  const namespace = namespaceFromRow(row) || (isConcreteNamespace(namespaceFallback) ? String(namespaceFallback).trim() : '');
-  const userId = documentUserId(row);
-  const document = normalizeDocumentForDisplay(row);
-  const documentText = pretty(normalizeDocumentContentForDisplay(row));
-  const metadataAvailable = Object.prototype.hasOwnProperty.call(row || {}, '_metadata');
-  const metadataKey = metadataAvailable ? JSON.stringify(row._metadata) : '';
-  const expiresAt = String(row?._expires_at || row?.data?._expires_at || document?._expires_at || '');
-  const expiryBehavior = String(row?._expiry_behavior || row?.data?._expiry_behavior || document?._expiry_behavior || 'archive');
-
-  useEffect(() => {
-    setViewMode('json');
-    setDetailTab('document');
-    setMetadataMode('view');
-    setMetadataText(pretty(row?._metadata || {}));
-    setMetadataError('');
-  }, [id, metadataKey]);
-
-  async function saveMetadata() {
-    const [metadata, error] = tryParseJson(metadataText || '{}');
-    if (error) return setMetadataError(`Invalid metadata JSON: ${error.message}`);
-    if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata)) {
-      return setMetadataError('Metadata must be a JSON object.');
-    }
-    setMetadataError('');
-    setMetadataSaving(true);
-    const result = await onUpdateMetadata(metadata);
-    setMetadataSaving(false);
-    if (result) {
-      setMetadataText(pretty(metadata));
-      setMetadataMode('view');
-    }
-  }
-
-  return (
-    <>
-      <button type="button" onClick={onClose} className="fixed inset-0 z-40 cursor-default bg-slate-950/20" aria-label="Close document details" />
-      <div className="fixed inset-y-0 right-0 z-50 flex w-full max-w-5xl flex-col border-l border-slate-300 bg-white shadow-2xl">
-        <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-200 px-5 py-4">
-        <div className="min-w-0">
-          <h3 className="text-lg font-semibold text-slate-950">Document Details</h3>
-          <p className="mt-1 truncate font-mono text-xs text-slate-500">{namespace ? `${namespace} · ` : ''}{id || 'no _id'}</p>
-        </div>
-        <button type="button" onClick={onClose} className="modal-close" aria-label="Close Document Details" title="Close"><span aria-hidden="true">&times;</span></button>
-        </div>
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-5 py-3">
-        <div className="flex flex-wrap gap-2">
-          <button onClick={onEdit} className="btn-primary">Edit Document</button>
-          <button onClick={onSetTtl} disabled={!id} className="btn-secondary">Document TTL</button>
-          <button onClick={onLifecycle} disabled={!id} className="btn-secondary">Document Lifecycle</button>
-          <button onClick={onCopyId} disabled={!id} className="btn-secondary disabled:cursor-not-allowed disabled:opacity-50">Copy _id</button>
-          <button onClick={onCopyJson} className="btn-secondary">Copy JSON</button>
-          <button onClick={onDelete} className="btn-danger">Delete</button>
-        </div>
-        <div className="flex gap-1 rounded-lg bg-slate-100 p-1" aria-label="Document detail tabs">
-          <button type="button" onClick={() => setDetailTab('document')} className={`btn-tab ${detailTab === 'document' ? 'btn-tab-active' : 'btn-tab-idle'}`}>Document</button>
-          <button type="button" onClick={() => setDetailTab('metadata')} className={`btn-tab ${detailTab === 'metadata' ? 'btn-tab-active' : 'btn-tab-idle'}`}>Metadata{metadataAvailable ? '' : ' · Empty'}</button>
-        </div>
-        </div>
-        <div className="grid gap-2 border-b border-slate-200 bg-slate-50 px-5 py-3 text-xs md:grid-cols-5">
-        <ContextPill label="_id" value={id || 'n/a'} mono />
-        <ContextPill label="_user_id" value={userId || 'none'} mono tone={userId ? 'selected' : 'default'} />
-        <ContextPill label="Namespace" value={namespace || 'n/a'} mono />
-        <ContextPill label="Expires" value={expiresAt || 'No TTL'} mono tone={expiresAt ? 'selected' : 'default'} />
-        <ContextPill label="On Expiry" value={expiryBehavior} />
-        </div>
-        <div className="min-h-0 flex-1 overflow-auto bg-slate-50 p-5">
-        {detailTab === 'document' ? (
-          <div className="space-y-3">
-            <div className="flex justify-end gap-1 rounded-lg bg-slate-100 p-1" aria-label="Document detail view">
-              <button type="button" onClick={() => setViewMode('tree')} className={`btn-tab ${viewMode === 'tree' ? 'btn-tab-active' : 'btn-tab-idle'}`}>Tree View</button>
-              <button type="button" onClick={() => setViewMode('json')} className={`btn-tab ${viewMode === 'json' ? 'btn-tab-active' : 'btn-tab-idle'}`}>JSON View</button>
-            </div>
-            {viewMode === 'tree' ? (
-              <DocumentUiEditor key={`detail:${id || 'document'}`} value={documentText} readOnly />
-            ) : (
-              <JsonEditor value={documentText} onChange={() => {}} minHeight="520px" readOnly />
-            )}
-          </div>
-        ) : (
-          <section className="space-y-3">
-            <div className="flex flex-wrap items-start justify-between gap-3">
-              <div>
-                <h4 className="text-sm font-semibold text-slate-950">Document Metadata</h4>
-                <p className="mt-1 text-xs text-slate-600">Metadata is stored separately from the document data and is available when the request includes <code>include_metadata: true</code>.</p>
-              </div>
-              <div className="flex gap-2">
-                {metadataMode === 'view' ? (
-                  <button type="button" onClick={() => { setMetadataMode('edit'); setMetadataError(''); }} className="btn-secondary">Edit Metadata</button>
-                ) : (
-                  <>
-                    <button type="button" onClick={() => { setMetadataMode('view'); setMetadataText(pretty(row?._metadata || {})); setMetadataError(''); }} className="btn-secondary">Cancel</button>
-                    <button type="button" onClick={saveMetadata} disabled={metadataSaving} className="btn-primary disabled:cursor-not-allowed disabled:opacity-50">{metadataSaving ? 'Saving...' : 'Save Metadata'}</button>
-                  </>
-                )}
-              </div>
-            </div>
-            {metadataError ? <div className="rounded-md border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-semibold text-rose-700">{metadataError}</div> : null}
-            <JsonEditor value={metadataText} onChange={setMetadataText} minHeight="420px" readOnly={metadataMode === 'view'} />
-          </section>
-        )}
-        </div>
-      </div>
-    </>
-  );
-}
-
-function DocumentLifecycleModal({ row, namespaceFallback, onClose, onSetTtl, onLifecycleOperation }) {
-  const [transitions, setTransitions] = useState([]);
-  const [lifecycleLoading, setLifecycleLoading] = useState(false);
-  const [lifecycleError, setLifecycleError] = useState('');
-  const [transitionForm, setTransitionForm] = useState({
-    name: '',
-    timing: 'after',
-    afterSeconds: '3600',
-    at: '',
-    whenText: '{}',
-    updateText: '{\n  "status": "expired"\n}',
-    ttlSeconds: '',
-    expiryBehavior: 'archive'
-  });
-  const id = documentId(row);
-  const namespace = namespaceFromRow(row) || (isConcreteNamespace(namespaceFallback) ? String(namespaceFallback).trim() : '');
-  const documentData = normalizeDocumentForDisplay(row);
-  const expiresAt = String(row?._expires_at || row?.data?._expires_at || documentData?._expires_at || '');
-  const expiryBehavior = String(row?._expiry_behavior || row?.data?._expiry_behavior || documentData?._expiry_behavior || 'archive');
-
-  useEffect(() => {
-    void loadTransitions();
-  }, [id]);
-
-  async function loadTransitions() {
-    if (!id) return;
-    setLifecycleLoading(true);
-    setLifecycleError('');
-    const data = await onLifecycleOperation('list_transitions', { document_id: id, page: 1, per_page: 100 }, namespace);
-    if (data) setTransitions(bestRows(data));
-    else setLifecycleError('Unable to load lifecycle transitions.');
-    setLifecycleLoading(false);
-  }
-
-  async function scheduleTransition() {
-    const [when, whenError] = tryParseJson(transitionForm.whenText || '{}');
-    const [update, updateError] = tryParseJson(transitionForm.updateText || '{}');
-    if (!transitionForm.name.trim()) return setLifecycleError('Transition name is required.');
-    if (whenError) return setLifecycleError(`Invalid condition JSON: ${whenError.message}`);
-    if (updateError || !update || typeof update !== 'object' || Array.isArray(update) || !Object.keys(update).length) return setLifecycleError('Update must be a non-empty JSON object.');
-    const payload = cleanPayload({
-      document_id: id,
-      name: transitionForm.name.trim(),
-      after_seconds: transitionForm.timing === 'after' ? parseOptionalInt(transitionForm.afterSeconds) : undefined,
-      at: transitionForm.timing === 'at' ? transitionForm.at || undefined : undefined,
-      when,
-      update,
-      ttl_seconds: parseOptionalInt(transitionForm.ttlSeconds),
-      expiry_behavior: transitionForm.ttlSeconds ? transitionForm.expiryBehavior : undefined
-    });
-    if (!payload.after_seconds && !payload.at) return setLifecycleError('Choose a valid execution time.');
-    setLifecycleError('');
-    const data = await onLifecycleOperation('schedule_transition', payload, namespace);
-    if (data) {
-      setTransitionForm((current) => ({ ...current, name: '' }));
-      await loadTransitions();
-    }
-  }
-
-  async function changeTransition(operation, transition) {
-    const transitionId = transition.transition_id || transition.id;
-    if (!transitionId) return;
-    const data = await onLifecycleOperation(operation, { transition_id: transitionId }, namespace);
-    if (data) await loadTransitions();
-  }
-
-  return createPortal(
-    <div className="fixed inset-0 z-[70] flex items-center justify-center bg-slate-950/45 p-4" role="dialog" aria-modal="true" aria-label="Document lifecycle">
-      <section className="flex max-h-[94vh] w-full max-w-6xl flex-col overflow-hidden rounded-md border border-slate-300 bg-white shadow-2xl">
-        <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-200 px-5 py-4">
-          <div className="min-w-0">
-            <h3 className="text-lg font-semibold text-slate-950">Document Lifecycle</h3>
-            <p className="mt-1 truncate font-mono text-xs text-slate-500">{namespace ? `${namespace} · ` : ''}{id}</p>
-          </div>
-          <button type="button" onClick={onClose} className="modal-close" aria-label="Close Document Lifecycle" title="Close"><span aria-hidden="true">&times;</span></button>
-        </div>
-        <div className="min-h-0 overflow-auto bg-slate-50 p-5">
-          <DocumentLifecyclePanel
-            expiresAt={expiresAt}
-            expiryBehavior={expiryBehavior}
-            transitions={transitions}
-            loading={lifecycleLoading}
-            error={lifecycleError}
-            form={transitionForm}
-            onForm={(patch) => setTransitionForm((current) => ({ ...current, ...patch }))}
-            onSetTtl={onSetTtl}
-            onRefresh={loadTransitions}
-            onSchedule={scheduleTransition}
-            onCancel={(transition) => changeTransition('cancel_transition', transition)}
-            onRetry={(transition) => changeTransition('retry_transition', transition)}
-          />
+            </>
+          )}
+          <CheckboxField label="Dry Run" checked={modal.dryRun} onChange={(dryRun) => onChange({ dryRun })} />
         </div>
       </section>
-    </div>,
-    document.body
-  );
-}
-
-function DocumentLifecyclePanel({ expiresAt, expiryBehavior, transitions, loading, error, form, onForm, onSetTtl, onRefresh, onSchedule, onCancel, onRetry }) {
-  return (
-    <section className="space-y-4">
-      <section className="panel">
-        <div className="panel-header-row">
-          <div>
-            <h3 className="text-sm font-bold text-slate-950">TTL Lifecycle</h3>
-            <p className="text-xs text-slate-600">TTL archives or permanently deletes the document when its expiration time is reached.</p>
-          </div>
-          <button type="button" onClick={onSetTtl} className="btn-secondary">Set Or Clear TTL</button>
-        </div>
-        <div className="grid gap-3 p-4 sm:grid-cols-2">
-          <MiniMeta label="Expires At" value={expiresAt || 'No TTL configured'} />
-          <MiniMeta label="Expiry Behavior" value={expiryBehavior || 'archive'} />
-        </div>
-      </section>
-
-      <section className="panel">
-        <div className="panel-header">
-          <h3 className="text-sm font-bold text-slate-950">Schedule Transition</h3>
-          <p className="text-xs text-slate-600">Apply a named conditional document mutation at a future time.</p>
-        </div>
-        <div className="space-y-4 p-4">
-          <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
-            <Field label="Name" value={form.name} onChange={(name) => onForm({ name })} placeholder="expire_invitation" />
-            <label>
-              <span className="field-label">Timing</span>
-              <select value={form.timing} onChange={(event) => onForm({ timing: event.target.value })} className="field-input">
-                <option value="after">After Seconds</option>
-                <option value="at">At Date/Time</option>
-              </select>
-            </label>
-            {form.timing === 'after'
-              ? <Field label="After Seconds" value={form.afterSeconds} onChange={(afterSeconds) => onForm({ afterSeconds })} placeholder="3600" />
-              : <Field label="Execute At" value={form.at} onChange={(at) => onForm({ at })} placeholder="2026-08-20T14:00:00Z" />}
-            <Field label="TTL After Transition" value={form.ttlSeconds} onChange={(ttlSeconds) => onForm({ ttlSeconds })} placeholder="optional seconds; 0 clears" />
-          </div>
-          <div className="grid gap-3 lg:grid-cols-2">
-            <label>
-              <span className="field-label">When (Filter Operators)</span>
-              <JsonEditor value={form.whenText} onChange={(whenText) => onForm({ whenText })} minHeight="160px" />
-            </label>
-            <label>
-              <span className="field-label">Update</span>
-              <JsonEditor value={form.updateText} onChange={(updateText) => onForm({ updateText })} minHeight="160px" />
-            </label>
-          </div>
-          <div className="flex flex-wrap items-end justify-between gap-3">
-            <label className="min-w-52">
-              <span className="field-label">Expiry Behavior</span>
-              <select value={form.expiryBehavior} onChange={(event) => onForm({ expiryBehavior: event.target.value })} disabled={!form.ttlSeconds} className="field-input">
-                <option value="archive">Archive</option>
-                <option value="delete">Delete</option>
-              </select>
-            </label>
-            <button type="button" onClick={onSchedule} className="btn-primary">Schedule Transition</button>
-          </div>
-          {error ? <p className="text-sm font-semibold text-rose-700">{error}</p> : null}
-        </div>
-      </section>
-
-      <section className="panel">
-        <div className="panel-header-row">
-          <div>
-            <h3 className="text-sm font-bold text-slate-950">Transition History</h3>
-            <p className="text-xs text-slate-600">Pending, completed, skipped, cancelled, and failed transitions remain visible.</p>
-          </div>
-          <button type="button" onClick={onRefresh} disabled={loading} className="btn-secondary">{loading ? 'Loading...' : 'Refresh'}</button>
-        </div>
-        {transitions.length ? (
-          <div className="overflow-x-auto">
-            <table className="data-grid min-w-[880px]">
-              <thead><tr><th className="data-grid-head">Name</th><th className="data-grid-head">Execute At</th><th className="data-grid-head">Status</th><th className="data-grid-head">Attempts</th><th className="data-grid-head">TTL</th><th className="data-grid-head text-right">Actions</th></tr></thead>
-              <tbody>
-                {transitions.map((transition, index) => (
-                  <tr key={transition.transition_id || transition.id || index}>
-                    <td className="data-grid-cell font-semibold">{transition.name || 'unnamed'}</td>
-                    <td className="data-grid-cell">{transition.execute_at || transition.at || 'n/a'}</td>
-                    <td className="data-grid-cell"><span className="badge badge-muted">{transition.status || 'unknown'}</span></td>
-                    <td className="data-grid-cell">{transition.attempts ?? 0}</td>
-                    <td className="data-grid-cell">{transition.ttl_seconds ?? 'none'}</td>
-                    <td className="data-grid-cell text-right">
-                      {transition.status === 'pending' ? <button type="button" onClick={() => onCancel(transition)} className="btn-label">Cancel</button> : null}
-                      {transition.status === 'failed' ? <button type="button" onClick={() => onRetry(transition)} className="btn-label-secondary">Retry</button> : null}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        ) : <div className="p-4"><EmptyCards message={loading ? 'Loading transitions...' : 'No lifecycle transitions have been scheduled for this document.'} /></div>}
-      </section>
-    </section>
+      {!deleting ? (
+        <StructuredEditor
+          label="Document"
+          description="Enter one object or an array of objects."
+          format={modal.dataFormat}
+          value={modal.dataText}
+          onChange={(dataText, dataFormat) => onChange({ dataText, dataFormat })}
+          minHeight="200px"
+        />
+      ) : null}
+    </WorkspaceDialog>
   );
 }
 
 function BatchActionModal({ modal, onChange, onClose, onSubmit }) {
-  const title = modal.action === 'set_ttl' ? 'Set TTL on selected documents' : modal.action === 'purge' ? 'Purge selected documents' : 'Delete selected documents';
-  const submitLabel = modal.action === 'set_ttl' ? 'Set TTL' : modal.action === 'purge' ? 'Purge documents' : 'Delete documents';
-  const danger = modal.action === 'purge' || modal.action === 'delete';
+  const setTtl = modal.action === 'set_ttl';
+  const purge = modal.action === 'purge';
+  const title = setTtl ? 'Set Document TTL' : purge ? 'Purge Selected Documents' : 'Delete Selected Documents';
   return (
-    <div className="fixed inset-0 z-[70] flex items-center justify-center bg-slate-950/45 p-4">
-      <div className="w-full max-w-xl rounded-md border border-slate-300 bg-white shadow-2xl">
-        <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-200 px-5 py-4">
-          <div>
-            <h3 className="text-lg font-semibold text-slate-950">{title}</h3>
-            <p className="mt-1 text-sm text-slate-600">{modal.ids.length} selected document{modal.ids.length === 1 ? '' : 's'} in this namespace.</p>
-          </div>
-          <button type="button" onClick={onClose} className="modal-close" aria-label={`Close ${title}`} title="Close"><span aria-hidden="true">&times;</span></button>
-        </div>
-
-        <div className="space-y-4 px-5 py-5">
-          <Field label="Namespace" value={modal.namespace || ''} onChange={() => {}} placeholder="namespace" readOnly />
-          <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
-            <div className="text-xs font-semibold uppercase tracking-wide text-slate-500">Selected IDs</div>
-            <div className="mt-2 max-h-28 overflow-auto font-mono text-xs text-slate-700">{modal.ids.join(', ')}</div>
-          </div>
-          {modal.action === 'set_ttl' ? (
-            <div className="grid gap-4 sm:grid-cols-2">
-              <Field label="TTL seconds" value={modal.ttlSeconds} onChange={(v) => onChange({ ttlSeconds: v })} placeholder="3600" />
-              <label className="block">
-                <span className="mb-1 block text-xs font-semibold uppercase tracking-wide text-slate-500">Expiry behavior</span>
-                <select value={modal.expiryBehavior} onChange={(e) => onChange({ expiryBehavior: e.target.value })} className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm outline-none focus:border-primary focus:ring-2 focus:ring-primary/20">
-                  <option value="archive">archive</option>
-                  <option value="delete">delete</option>
-                </select>
-              </label>
-            </div>
-          ) : (
-            <div className={`rounded-lg border px-3 py-3 text-sm ${modal.action === 'purge' ? 'border-rose-200 bg-rose-50 text-rose-800' : 'border-amber-200 bg-amber-50 text-amber-800'}`}>
-              {modal.action === 'purge' ? 'Purge hard-deletes the selected documents without archiving them.' : 'Delete soft-deletes the selected documents into archive according to the API policy.'}
-            </div>
-          )}
-          <CheckboxField label="Dry run" checked={modal.dryRun} onChange={(v) => onChange({ dryRun: v })} />
-        </div>
-
-        <div className="flex flex-wrap justify-end gap-2 border-t border-slate-200 px-5 py-4">
-          <button onClick={onClose} className="btn-secondary">Cancel</button>
-          <button onClick={onSubmit} className={danger ? 'btn-danger' : 'btn-primary'}>{submitLabel}</button>
-        </div>
+    <WorkspaceDialog
+      icon="data"
+      title={title}
+      subtitle={`${modal.ids.length} selected ${modal.ids.length === 1 ? 'document' : 'documents'}`}
+      submitLabel={modal.dryRun ? 'Run Preview' : setTtl ? 'Set TTL' : purge ? 'Purge Documents' : 'Delete Documents'}
+      busyLabel={modal.dryRun ? 'Running...' : setTtl ? 'Updating...' : 'Deleting...'}
+      onClose={onClose}
+      onSubmit={onSubmit}
+      destructive={!setTtl && !modal.dryRun}
+    >
+      <div className="sqlite-row-keys">
+        <span className="field-label mb-0">Namespace</span>
+        <code className="min-w-0 break-all text-xs font-semibold">{modal.namespace}</code>
       </div>
-    </div>
+      <div>
+        <h4 className="field-label">Selected IDs</h4>
+        <div className="max-h-28 overflow-auto break-all rounded border border-panel-line bg-primary-soft px-3 py-2 font-mono text-xs">{modal.ids.join(', ')}</div>
+      </div>
+      {setTtl ? (
+        <div className="sqlite-row-fields">
+          <Field label="TTL Seconds" value={modal.ttlSeconds} onChange={(ttlSeconds) => onChange({ ttlSeconds })} placeholder="3600" />
+          <label className="block">
+            <span className="field-label">Expiry Behavior</span>
+            <select value={modal.expiryBehavior} onChange={(event) => onChange({ expiryBehavior: event.target.value })} className="field-input">
+              <option value="archive">Archive</option>
+              <option value="delete">Delete</option>
+            </select>
+          </label>
+        </div>
+      ) : (
+        <p className="rounded border border-panel-line px-3 py-2 text-sm">{purge ? 'Purge permanently deletes these documents without archiving them.' : 'Delete moves these documents to the archive.'}</p>
+      )}
+      <CheckboxField label="Dry Run" checked={modal.dryRun} onChange={(dryRun) => onChange({ dryRun })} />
+    </WorkspaceDialog>
   );
 }
 
@@ -3616,165 +2603,6 @@ function CheckboxField({ label, checked, onChange }) {
       <input type="checkbox" checked={checked} onChange={(e) => onChange(e.target.checked)} className="h-4 w-4 rounded border-slate-300 text-primary focus:ring-primary" />
       {label}
     </label>
-  );
-}
-
-function DbStatsPanel({ db, dbInfo, namespaces, stats, dataCount, rollups, onRefresh, onSnapshot }) {
-  const totalLiveEntries = Number(dataCount?.documents?.total ?? namespaces.reduce((sum, item) => sum + Number(item.live_count ?? item.count ?? 0), 0));
-  const totalArchiveEntries = Number(dataCount?.documents?.archived ?? namespaces.reduce((sum, item) => sum + Number(item.__kdb_archive_count ?? item.archive_count ?? 0), 0));
-  const totalLiveBytes = Number(dataCount?.documents?.size_bytes ?? namespaces.reduce((sum, item) => sum + Number(item.live_bytes ?? item.size_bytes ?? 0), 0));
-  const namespaceCount = Number(dataCount?.documents?.namespaces ?? namespaces.length);
-  const latest = rollups[rollups.length - 1] || null;
-  const previous = rollups[rollups.length - 2] || null;
-  const delta = latest && previous ? {
-    requests: Number(latest.requests_total || 0) - Number(previous.requests_total || 0),
-    reads: Number(latest.reads_total || 0) - Number(previous.reads_total || 0),
-    writes: Number(latest.writes_total || 0) - Number(previous.writes_total || 0),
-    errors: Number(latest.errors_total || 0) - Number(previous.errors_total || 0)
-  } : null;
-
-  return (
-    <section className="space-y-4">
-      <section className="panel">
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-4 py-3">
-          <div>
-            <h3 className="text-sm font-semibold text-slate-950">Database stats</h3>
-            <p className="font-mono text-xs text-slate-500">{db}</p>
-          </div>
-          <div className="flex flex-wrap gap-2">
-            <button onClick={onRefresh} className="btn-secondary">Refresh</button>
-            <button onClick={onSnapshot} className="btn-primary">Snapshot now</button>
-          </div>
-        </div>
-        <div className="grid gap-3 p-4 sm:grid-cols-2 xl:grid-cols-4">
-          <StatsTile label="Namespaces" value={formatNumber(namespaceCount)} />
-          <StatsTile label="Live entries" value={formatNumber(totalLiveEntries)} />
-          <StatsTile label="Archive entries" value={formatNumber(totalArchiveEntries)} />
-          <StatsTile label="DB size on disk" value={formatBytes(dbInfo?.local_size_bytes ?? dbInfo?.size_bytes ?? totalLiveBytes)} />
-          <StatsTile label="On local" value={truthyLabel(dbInfo?.on_local)} />
-          <StatsTile label="On S3" value={truthyLabel(dbInfo?.on_s3)} />
-          <StatsTile label="Loaded" value={truthyLabel(dbInfo?.loaded)} />
-          <StatsTile label="Live data bytes" value={formatBytes(totalLiveBytes)} />
-        </div>
-      </section>
-
-      <section className="panel">
-        <div className="border-b border-slate-200 px-4 py-3">
-          <h3 className="text-sm font-semibold text-slate-950">Stored data count</h3>
-          <p className="text-xs text-slate-500">Exact current inventory across Kokoa products and user-created SQLite tables.</p>
-        </div>
-        <div className="grid gap-3 p-4 sm:grid-cols-2 xl:grid-cols-5">
-          <StatsTile label="Users" value={formatNumber(dataCount?.users?.total)} />
-          <StatsTile label="Active users" value={formatNumber(dataCount?.users?.active)} />
-          <StatsTile label="Files" value={formatNumber(dataCount?.files?.total)} />
-          <StatsTile label="Metric events" value={formatNumber(dataCount?.metrics?.events)} />
-          <StatsTile label="SQL table rows" value={formatNumber(dataCount?.tables?.total_rows)} />
-        </div>
-        <div className="grid gap-4 border-t border-slate-200 p-4 xl:grid-cols-2">
-          <DataCountList
-            title="Namespace counts"
-            items={dataCount?.documents?.items || []}
-            primaryKey="namespace"
-            valueKey="total"
-            secondaryKey="archived"
-            secondaryLabel="archived"
-          />
-          <DataCountList
-            title="User-created tables"
-            items={dataCount?.tables?.items || []}
-            primaryKey="name"
-            valueKey="rows"
-          />
-        </div>
-      </section>
-
-      <section className="panel">
-        <div className="border-b border-slate-200 px-4 py-3">
-          <h3 className="text-sm font-semibold text-slate-950">Request counters</h3>
-          <p className="text-xs text-slate-500">Live counters are held in memory; snapshots persist them into the DB.</p>
-        </div>
-        <div className="grid gap-3 p-4 sm:grid-cols-2 xl:grid-cols-6">
-          <StatsTile label="Requests" value={formatNumber(stats?.requests_total)} />
-          <StatsTile label="Reads" value={formatNumber(stats?.reads_total)} />
-          <StatsTile label="Writes" value={formatNumber(stats?.writes_total)} />
-          <StatsTile label="Errors" value={formatNumber(stats?.errors_total)} />
-          <StatsTile label="In flight" value={formatNumber(stats?.in_flight)} />
-          <StatsTile label="Last access" value={formatTimestamp(stats?.last_accessed_at)} compact />
-        </div>
-        {delta ? (
-          <div className="grid gap-3 border-t border-slate-200 p-4 sm:grid-cols-2 xl:grid-cols-4">
-            <StatsTile label="Snapshot delta requests" value={signedNumber(delta.requests)} />
-            <StatsTile label="Snapshot delta reads" value={signedNumber(delta.reads)} />
-            <StatsTile label="Snapshot delta writes" value={signedNumber(delta.writes)} />
-            <StatsTile label="Snapshot delta errors" value={signedNumber(delta.errors)} />
-          </div>
-        ) : null}
-      </section>
-
-      <section className="panel">
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-4 py-3">
-          <div>
-            <h3 className="text-sm font-semibold text-slate-950">Stats snapshots</h3>
-            <p className="text-xs text-slate-500">{rollups.length} persisted snapshot{rollups.length === 1 ? '' : 's'}</p>
-          </div>
-        </div>
-        <div className="overflow-auto p-4">
-          {rollups.length ? (
-            <table className="w-full min-w-[860px] border-separate border-spacing-0 text-sm">
-              <thead>
-                <tr>
-                  {['ts', 'requests', 'reads', 'writes', 'errors', 'in flight', 'last access'].map((head) => <th key={head} className="border-b border-slate-300 bg-slate-100 px-3 py-2 text-left text-xs font-semibold uppercase tracking-wide text-slate-600">{head}</th>)}
-                </tr>
-              </thead>
-              <tbody>
-                {rollups.map((item, idx) => (
-                  <tr key={`${item.ts}-${idx}`} className="odd:bg-white even:bg-slate-50">
-                    <td className="border-b border-slate-200 px-3 py-2 font-mono text-xs text-slate-900">{formatTimestamp(item.ts)}</td>
-                    <td className="border-b border-slate-200 px-3 py-2 font-mono text-xs">{formatNumber(item.requests_total)}</td>
-                    <td className="border-b border-slate-200 px-3 py-2 font-mono text-xs">{formatNumber(item.reads_total)}</td>
-                    <td className="border-b border-slate-200 px-3 py-2 font-mono text-xs">{formatNumber(item.writes_total)}</td>
-                    <td className="border-b border-slate-200 px-3 py-2 font-mono text-xs">{formatNumber(item.errors_total)}</td>
-                    <td className="border-b border-slate-200 px-3 py-2 font-mono text-xs">{formatNumber(item.in_flight)}</td>
-                    <td className="border-b border-slate-200 px-3 py-2 font-mono text-xs">{formatTimestamp(item.last_accessed_at)}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          ) : <EmptyCards message="No stats snapshots yet. Use Snapshot now to persist the current counters." />}
-        </div>
-      </section>
-    </section>
-  );
-}
-
-function DataCountList({ title, items, primaryKey, valueKey, secondaryKey = null, secondaryLabel = '' }) {
-  return (
-    <div className="overflow-hidden rounded-md border border-slate-200">
-      <div className="flex items-center justify-between bg-slate-50 px-3 py-2">
-        <h4 className="text-xs font-semibold uppercase tracking-wide text-slate-600">{title}</h4>
-        <span className="font-mono text-xs text-slate-500">{items.length}</span>
-      </div>
-      <div className="max-h-64 divide-y divide-slate-100 overflow-auto">
-        {items.length ? items.map((item) => (
-          <div key={item[primaryKey]} className="flex items-center justify-between gap-3 px-3 py-2 text-xs">
-            <span className="truncate font-mono text-slate-800" title={String(item[primaryKey])}>{item[primaryKey]}</span>
-            <span className="shrink-0 font-mono font-semibold text-slate-700">
-              {formatNumber(item[valueKey])}
-              {secondaryKey ? <span className="ml-2 font-normal text-slate-400">{formatNumber(item[secondaryKey])} {secondaryLabel}</span> : null}
-            </span>
-          </div>
-        )) : <div className="px-3 py-6 text-center text-xs text-slate-500">No data</div>}
-      </div>
-    </div>
-  );
-}
-
-function StatsTile({ label, value, compact = false }) {
-  return (
-    <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-3">
-      <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">{label}</div>
-      <div className={`mt-1 break-words font-mono font-semibold text-slate-950 ${compact ? 'text-xs' : 'text-lg'}`}>{value ?? 'n/a'}</div>
-    </div>
   );
 }
 
@@ -3856,22 +2684,21 @@ function NamespaceTable({ namespaces, selected, onSelect, compact = false, empty
   );
 }
 
-const identityModes = [
-  { id: 'users', label: 'Browse' },
-  { id: 'add', label: 'Add Identity' },
-  { id: 'update', label: 'Update' },
-  { id: 'get', label: 'Get Identity' }
+const IDENTITY_VIEWS = [
+  { id: 'all', label: 'All Identities', icon: '◎' },
+  { id: 'active', label: 'Active Users', icon: '●', status: 'active' },
+  { id: 'unverified', label: 'Unverified', icon: '○', emailVerified: false },
+  { id: 'suspended', label: 'Suspended', icon: '⊘', status: 'suspended' }
 ];
 
 const identityStatuses = ['active', 'inactive', 'suspended', 'deleted', 'banned'];
 const identityProviders = ['', 'google', 'github', 'facebook', 'apple', 'microsoft', 'linkedin', 'x', 'discord', 'amazon', 'auth0', 'okta', 'custom'];
+const EMPTY_IDENTITY_QUERY = { search: '', status: '', emailVerified: '', email: '', username: '', sort: '', page: 1, perPage: 25 };
+const EMPTY_IDENTITY_LOOKUP = { user_id: '', email: '', username: '', provider: '', provider_user_id: '' };
 
-function emptyIdentityForm(action = 'create') {
+function emptyIdentityForm() {
   return {
-    action,
-    user_id: '',
-    email: '',
-    username: '',
+    ...EMPTY_IDENTITY_LOOKUP,
     phone: '',
     first_name: '',
     last_name: '',
@@ -3879,70 +2706,87 @@ function emptyIdentityForm(action = 'create') {
     status: 'active',
     status_reason: '',
     requires_password_change: false,
-    provider: '',
-    provider_user_id: '',
-    lookup_search: '',
     dataText: '{}'
   };
 }
 
 function IdentityPanel({ db, gateway, runStatusCall, showToast }) {
-  const [mode, setMode] = useState('users');
   const [identityScope, setIdentityScope] = useState('all');
-  const [userAction, setUserAction] = useState('create');
-  const [requestOpen, setRequestOpen] = useState(false);
-  const [listResponse, setListResponse] = useState(null);
-  const [listDurationMs, setListDurationMs] = useState(null);
-  const [actionResponse, setActionResponse] = useState(null);
-  const [actionDurationMs, setActionDurationMs] = useState(null);
+  const [activePanel, setActivePanel] = useState(null);
+  const [draft, setDraft] = useState(EMPTY_IDENTITY_QUERY);
+  const [applied, setApplied] = useState(EMPTY_IDENTITY_QUERY);
+  const [lookup, setLookup] = useState(EMPTY_IDENTITY_LOOKUP);
+  const [listResult, setListResult] = useState(null);
   const [selectedUserIds, setSelectedUserIds] = useState([]);
   const [selectedUserDetails, setSelectedUserDetails] = useState(null);
   const [detailTab, setDetailTab] = useState('overview');
   const [bulkModal, setBulkModal] = useState(null);
-  const [updateLookupId, setUpdateLookupId] = useState('');
-  const [getHasResults, setGetHasResults] = useState(false);
-  const [userQuery, setUserQuery] = useState({
-    search: '',
-    status: '',
-    emailVerified: '',
-    email: '',
-    username: '',
-    page: '1',
-    perPage: '25'
-  });
-  const [userForm, setUserForm] = useState(() => emptyIdentityForm());
-  const [statusForm, setStatusForm] = useState({
-    user_id: '',
-    status: 'active',
-    status_reason: '',
-    status_expires_in: '',
-    status_expires_at: '',
-    status_next: 'active',
-    status_next_reason: '',
-    changed_by: ''
-  });
-  const [providerForm, setProviderForm] = useState({
-    user_id: '',
-    provider: 'github',
-    provider_user_id: '',
-    email: '',
-    dataText: '{}'
-  });
-
-  const request = buildIdentityRequest(db, mode, userAction, 'link', userForm, statusForm, null, providerForm, userQuery);
-  const requestText = pretty(request);
-  const users = extractArray(listResponse, ['data.items', 'items']);
-  const visibleUsers = identityScope === 'unverified'
-    ? users.filter((user) => !user.email_verified_at)
-    : users;
+  const [modal, setModal] = useState(null);
+  const [statusForm, setStatusForm] = useState(null);
+  const [providerForm, setProviderForm] = useState(null);
+  const listRequestId = useRef(0);
+  const detailRequestId = useRef(0);
+  const queryButton = useRef(null);
+  const findButton = useRef(null);
+  const panelId = useId();
+  const currentView = IDENTITY_VIEWS.find((view) => view.id === identityScope);
+  const users = extractArray(listResult?.data, ['data.items', 'items']);
+  const totalUsers = listResult?.data?.data?.total_items;
+  const nextQuery = { ...draft, page: 1, perPage: applied.perPage };
+  const lookupRequest = {
+    db,
+    operation: 'user_get',
+    payload: cleanPayload(Object.fromEntries(Object.entries(lookup).map(([key, value]) => [key, userFormValue(value)])))
+  };
 
   useEffect(() => {
-    if (db) void runIdentityRequest(buildIdentityListRequest(db, userQuery), { silent: true });
+    if (db) void refreshUsers(EMPTY_IDENTITY_QUERY);
+    return () => {
+      listRequestId.current += 1;
+      detailRequestId.current += 1;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [db]);
 
-  function updateUser(patch) {
-    setUserForm((prev) => ({ ...prev, ...patch }));
+  async function refreshUsers(query = applied, scope = identityScope) {
+    const requestId = ++listRequestId.current;
+    await runStatusCall(async () => {
+      const started = performance.now();
+      const data = await gateway(buildIdentityListRequest(db, query));
+      if (requestId !== listRequestId.current) return;
+      setIdentityScope(scope);
+      setApplied(query);
+      setListResult({ data, durationMs: performance.now() - started });
+      setSelectedUserIds([]);
+    });
+  }
+
+  function viewFilters(view) {
+    return { status: view.status ?? '', emailVerified: view.emailVerified ?? '' };
+  }
+
+  function selectIdentityScope(scope) {
+    const view = IDENTITY_VIEWS.find((item) => item.id === scope);
+    const next = { ...applied, ...viewFilters(view), page: 1 };
+    setDraft(next);
+    setActivePanel(null);
+    void refreshUsers(next, scope);
+  }
+
+  function runQuery() {
+    const scope = (currentView.status && currentView.status !== nextQuery.status)
+      || (currentView.emailVerified === false && nextQuery.emailVerified !== false)
+      ? 'all' : identityScope;
+    return refreshUsers(nextQuery, scope);
+  }
+
+  function changePanel(panel) {
+    setActivePanel((current) => current === panel ? null : panel);
+  }
+
+  function closePanel() {
+    setActivePanel(null);
+    (activePanel === 'query' ? queryButton : findButton).current?.focus();
   }
 
   function updateStatus(patch) {
@@ -3953,201 +2797,123 @@ function IdentityPanel({ db, gateway, runStatusCall, showToast }) {
     setProviderForm((prev) => ({ ...prev, ...patch }));
   }
 
-  function updateUserQuery(patch) {
-    setUserQuery((prev) => ({ ...prev, ...patch }));
-  }
-
-  async function runIdentityRequest(nextRequest = request, opts = {}) {
-    if (!db) return showToast('Select a DB first', true);
-    if (!nextRequest) return;
-    const runner = async () => {
-      const started = performance.now();
-      const data = await gateway(nextRequest);
-      const elapsed = performance.now() - started;
-      if (nextRequest.operation === 'user_query') {
-        setListResponse(data);
-        setListDurationMs(elapsed);
-        setSelectedUserIds([]);
-      } else {
-        setActionResponse(data);
-        setActionDurationMs(elapsed);
-      }
-      return data;
-    };
-    if (opts.silent) {
-      try {
-        return await runner();
-      } catch (_) {
-        // Keep the first render calm if identity tables are not initialized yet.
-      }
-      return null;
-    }
-    return runStatusCall(runner);
-  }
-
-  async function copyIdentityRequest() {
-    await navigator.clipboard.writeText(requestText);
-    showToast('Identity request copied');
-  }
-
-  function loadUserIntoForms(item) {
-    if (!item?.id) return;
-    updateUser({
-      user_id: item.id || '',
-      email: item.email || '',
-      username: item.username || '',
-      phone: item.phone || '',
-      first_name: item.first_name || '',
-      last_name: item.last_name || '',
-      profile_photo: item.profile_photo || '',
+  async function fetchUserDetails(userId, requestId, open = false) {
+    const data = await gateway({ db, operation: 'user_get_details', payload: { user_id: userId } });
+    if (requestId !== detailRequestId.current) return;
+    const details = data?.data;
+    const item = details?.item;
+    if (!item) return showToast('Identity not found', true);
+    setSelectedUserDetails(details);
+    setStatusForm({
+      user_id: item.id,
       status: item.status || 'active',
       status_reason: item.status_reason || '',
-      requires_password_change: !!item.requires_password_change,
-      provider: '',
-      provider_user_id: '',
-      lookup_search: '',
-      action: 'update',
-      dataText: pretty(item.data || {})
-    });
-    updateStatus({
-      user_id: item.id || '',
-      status: item.status || 'active',
-      status_reason: item.status_reason || '',
+      status_expires_in: '',
       status_expires_at: item.status_expires_at || '',
       status_next: item.status_next || '',
-      status_next_reason: item.status_next_reason || ''
+      status_next_reason: item.status_next_reason || '',
+      changed_by: ''
     });
-    updateProvider({ user_id: item.id || '', email: item.email || '' });
-  }
-
-  function changeMode(nextMode) {
-    setMode(nextMode);
-    setRequestOpen(false);
-    setActionResponse(null);
-    setActionDurationMs(null);
-    setGetHasResults(false);
-    if (nextMode === 'add') {
-      setUserAction('create');
-      setUserForm(emptyIdentityForm());
-      setSelectedUserDetails(null);
-    } else if (nextMode === 'update') {
-      setUserAction('update');
-      const current = selectedUserDetails?.item;
-      if (current) loadUserIntoForms(current);
-    } else if (nextMode === 'get') {
-      setUserAction('get');
-      setUserForm(emptyIdentityForm('get'));
+    if (open) {
+      setDetailTab('overview');
+      setProviderForm({ provider: 'github', provider_user_id: '', email: item.email || '', dataText: '{}' });
     }
-  }
-
-  async function refreshUsers(page = userQuery.page, perPage = userQuery.perPage) {
-    const next = { ...userQuery, page: String(page), perPage: String(perPage) };
-    setUserQuery(next);
-    await runIdentityRequest(buildIdentityListRequest(db, next));
-  }
-
-  async function selectIdentityScope(scope) {
-    setIdentityScope(scope);
-    const status = scope === 'active' ? 'active' : scope === 'suspended' ? 'suspended' : '';
-    const next = { ...userQuery, status, emailVerified: scope === 'unverified' ? false : '', page: '1' };
-    setUserQuery(next);
-    await runIdentityRequest(buildIdentityListRequest(db, next));
   }
 
   async function loadUserDetails(user) {
-    const userId = user?.id;
-    if (!userId) return;
-    await runStatusCall(async () => {
-      const started = performance.now();
-      const data = await gateway({ db, operation: 'user_get_details', payload: { user_id: userId } });
-      setSelectedUserDetails(data?.data || null);
-      setActionDurationMs(performance.now() - started);
-      loadUserIntoForms(data?.data?.item || user);
-      setDetailTab('overview');
-      return data;
-    });
-  }
-
-  async function loadIdentityForUpdate() {
-    const userId = updateLookupId.trim();
-    if (!userId) return showToast('Enter an identity id first', true);
-    const data = await runIdentityRequest({ db, operation: 'user_get', payload: { user_id: userId } });
-    const user = data?.data?.item;
-    if (!user) return showToast('Identity not found', true);
-    loadUserIntoForms(user);
-    showToast('Identity loaded');
-  }
-
-  async function submitIdentity() {
-    if (mode === 'update' && !userForm.user_id.trim()) return showToast('Identity id is required for updates', true);
-    if (mode === 'add' && Boolean(userForm.provider) !== Boolean(userForm.provider_user_id.trim())) {
-      return showToast('Provider and provider user id must be provided together', true);
-    }
-    const data = await runIdentityRequest(request);
-    if (!data) return;
-    const user = data?.data?.item;
-    if (user) loadUserIntoForms(user);
-    showToast(mode === 'add' ? 'Identity created' : 'Identity updated');
-    await runIdentityRequest(buildIdentityListRequest(db, userQuery), { silent: true });
+    const requestId = ++detailRequestId.current;
+    await runStatusCall(() => fetchUserDetails(user.id, requestId, true));
   }
 
   async function findIdentity() {
-    const hasSelector = [userForm.user_id, userForm.email, userForm.username, userForm.lookup_search].some((value) => String(value || '').trim())
-      || (userForm.provider && userForm.provider_user_id);
-    if (!hasSelector) return showToast('Enter an id, email, username, name/phone, or provider identity', true);
-    const data = await runIdentityRequest(request);
-    if (!data) return;
-    if (request.operation === 'user_query') {
-      setGetHasResults(true);
-      return;
-    }
-    const user = data?.data?.item;
-    if (!user) return showToast('Identity not found', true);
-    await loadUserDetails(user);
-  }
-
-  async function searchIdentities(page = 1, perPage = userQuery.perPage) {
-    const search = String(userForm.lookup_search || '').trim();
-    if (!search) return;
-    setUserQuery((prev) => ({ ...prev, perPage: String(perPage) }));
-    await runIdentityRequest({
-      db,
-      operation: 'user_query',
-      payload: { search, page: Number(page), per_page: Number(perPage) }
+    const { user_id, email, username, provider, provider_user_id } = lookupRequest.payload;
+    if (Boolean(provider) !== Boolean(provider_user_id)) return showToast('Provider and provider user ID must be provided together', true);
+    if (!user_id && !email && !username && !provider) return showToast('Enter an identity ID, email, username, or provider identity', true);
+    const requestId = ++detailRequestId.current;
+    await runStatusCall(async () => {
+      const data = await gateway(lookupRequest);
+      if (requestId !== detailRequestId.current) return;
+      const item = data?.data?.item;
+      if (!item) return showToast('Identity not found', true);
+      await fetchUserDetails(item.id, requestId, true);
     });
-    setGetHasResults(true);
   }
 
-  async function refreshSelectedDetails(userId = selectedUserDetails?.item?.id) {
-    if (!userId) return;
-    const data = await gateway({ db, operation: 'user_get_details', payload: { user_id: userId } });
-    setSelectedUserDetails(data?.data || null);
-    loadUserIntoForms(data?.data?.item || {});
+  function closeDetails() {
+    detailRequestId.current += 1;
+    setSelectedUserDetails(null);
+  }
+
+  function openIdentityForm(user) {
+    const form = emptyIdentityForm();
+    if (user) {
+      Object.assign(form, {
+        user_id: user.id,
+        email: user.email ?? '',
+        username: user.username ?? '',
+        phone: user.phone ?? '',
+        first_name: user.first_name ?? '',
+        last_name: user.last_name ?? '',
+        profile_photo: user.profile_photo ?? '',
+        requires_password_change: !!user.requires_password_change,
+        dataText: pretty(user.data ?? {})
+      });
+    }
+    closeDetails();
+    setModal({ form, editing: !!user });
+  }
+
+  async function submitIdentity() {
+    const { editing, form } = modal;
+    if (!editing && Boolean(form.provider) !== Boolean(form.provider_user_id.trim())) {
+      return 'Provider and provider user ID must be provided together.';
+    }
+    const [data, error] = tryParseJson(form.dataText || '{}');
+    if (error) return `Invalid application data JSON: ${error.message}`;
+    if (!data || typeof data !== 'object' || Array.isArray(data)) return 'Application data must be a JSON object.';
+    try {
+      await gateway(buildIdentityProfileRequest(db, form, editing, data));
+    } catch (error) {
+      return error.message || 'Could not save the identity.';
+    }
+    setModal(null);
+    showToast(editing ? 'Identity updated' : 'Identity created');
+    await refreshUsers();
   }
 
   async function manageProvider(action, providerItem) {
     const source = providerItem || providerForm;
+    const userId = selectedUserDetails?.item?.id;
+    if (!userId) return;
     const payload = cleanPayload({
-      user_id: selectedUserDetails?.item?.id,
+      user_id: userId,
       provider: source.provider,
       provider_user_id: source.provider_user_id,
       email: action === 'link' ? source.email : undefined,
       data: action === 'link' ? parseJsonObjectOrEmpty(providerForm.dataText) : undefined
     });
-    if (!payload.provider || !payload.provider_user_id) return showToast('Provider and provider user id are required', true);
+    if (!payload.provider || !payload.provider_user_id) return showToast('Provider and provider user ID are required', true);
     const operation = action === 'unlink' ? 'user_unlink_provider' : 'user_link_provider';
-    const data = await runIdentityRequest({ db, operation, payload });
-    if (!data) return;
-    await refreshSelectedDetails();
-    if (action === 'link') updateProvider({ provider_user_id: '', email: selectedUserDetails?.item?.email || '', dataText: '{}' });
+    const requestId = detailRequestId.current;
+    const result = await runStatusCall(() => gateway({ db, operation, payload }));
+    if (!result) return;
+    if (requestId === detailRequestId.current) {
+      if (action === 'link') updateProvider({ provider_user_id: '', email: selectedUserDetails.item.email || '', dataText: '{}' });
+      await runStatusCall(() => fetchUserDetails(userId, requestId));
+    }
     showToast(action === 'link' ? 'Provider linked' : 'Provider unlinked');
+    await refreshUsers();
   }
 
   async function updateSelectedStatus() {
-    const data = await runIdentityRequest(buildIdentityRequest(db, 'status', 'update', 'link', userForm, statusForm, null, providerForm, userQuery));
-    if (!data) return;
-    await refreshSelectedDetails();
+    const requestId = detailRequestId.current;
+    const result = await runStatusCall(() => gateway(buildIdentityStatusRequest(db, statusForm)));
+    if (!result) return;
+    if (requestId === detailRequestId.current) {
+      await runStatusCall(() => fetchUserDetails(statusForm.user_id, requestId));
+    }
     showToast('Identity status updated');
+    await refreshUsers();
   }
 
   async function deleteSelectedIdentity(purge) {
@@ -4155,127 +2921,107 @@ function IdentityPanel({ db, gateway, runStatusCall, showToast }) {
     if (!userId) return;
     const label = purge ? 'Purge identity and all related metadata' : 'Soft delete identity';
     if (!window.confirm(`${label}?`)) return;
-    const data = await runIdentityRequest({ db, operation: 'user_delete', payload: { user_id: userId, purge } });
-    if (!data) return;
-    setSelectedUserDetails(null);
-    await runIdentityRequest(buildIdentityListRequest(db, userQuery), { silent: true });
+    const requestId = detailRequestId.current;
+    const result = await runStatusCall(() => gateway({ db, operation: 'user_delete', payload: { user_id: userId, purge } }));
+    if (!result) return;
+    if (requestId === detailRequestId.current) closeDetails();
+    await refreshUsers();
   }
 
   async function runBulkAction() {
-    if (!bulkModal || !selectedUserIds.length) return;
     const ids = [...selectedUserIds];
-    const action = bulkModal.action;
-    const status = String(bulkModal.status || '').trim();
-    const purge = !!bulkModal.purge;
-    if (action === 'status' && !status) return showToast('Status is required', true);
-    if (action === 'delete' && !window.confirm(`Delete ${ids.length} selected user${ids.length === 1 ? '' : 's'}?`)) return;
-    await runStatusCall(async () => {
-      const started = performance.now();
-      const results = [];
+    const { action, status, status_reason, purge } = bulkModal;
+    if (!ids.length) return 'Select at least one user.';
+    if (action === 'status' && !status.trim()) return 'Status is required.';
+    let completed = 0;
+    try {
       for (const user_id of ids) {
         const request = action === 'status'
-          ? { db, operation: 'user_update_status', payload: cleanPayload({ user_id, status, status_reason: userFormValue(bulkModal.status_reason) }) }
-          : { db, operation: 'user_delete', payload: cleanPayload({ user_id, status_reason: userFormValue(bulkModal.status_reason), purge }) };
-        results.push(await gateway(request));
+          ? { db, operation: 'user_update_status', payload: cleanPayload({ user_id, status, status_reason }) }
+          : { db, operation: 'user_delete', payload: cleanPayload({ user_id, status_reason, purge }) };
+        await gateway(request);
+        completed += 1;
       }
-      const list = await gateway(buildIdentityListRequest(db, userQuery));
-      setListResponse(list);
-      setListDurationMs(performance.now() - started);
-      setSelectedUserIds([]);
-      setBulkModal(null);
-      return { results };
-    });
+    } catch (error) {
+      if (completed) {
+        setSelectedUserIds(ids.slice(completed));
+        setBulkModal((current) => ({ ...current, partial: true }));
+        return `${completed} of ${ids.length} changes saved. ${error.message}`;
+      }
+      return error.message || 'Could not update the selected users.';
+    }
+    setBulkModal(null);
+    showToast(`${completed} ${completed === 1 ? 'identity' : 'identities'} updated`);
+    await refreshUsers();
   }
 
   return (
-    <section className="space-y-4">
-      <IdentitySubnav mode={mode} onMode={changeMode} totalUsers={listResponse?.data?.total_items} onRefreshUsers={() => refreshUsers()} />
-
-      {mode === 'users' ? (
-        <DataBrowserFrame
-          label="Identity Views"
-          items={[
-            { id: 'all', label: 'All Identities', count: identityScope === 'all' ? listResponse?.data?.total_items : undefined, icon: '◎' },
-            { id: 'active', label: 'Active Users', count: identityScope === 'active' ? listResponse?.data?.total_items : undefined, icon: '●' },
-            { id: 'unverified', label: 'Unverified', count: identityScope === 'unverified' ? visibleUsers.length : undefined, icon: '○' },
-            { id: 'suspended', label: 'Suspended', count: identityScope === 'suspended' ? listResponse?.data?.total_items : undefined, icon: '⊘' }
-          ]}
-          selected={identityScope}
-          onSelect={selectIdentityScope}
-          searchPlaceholder="Filter identity views..."
-        >
-          <div className="data-browser-stack min-w-0">
-            <IdentityBrowseToolbar form={userQuery} onChange={updateUserQuery} onRun={() => refreshUsers(1, userQuery.perPage)} onReset={() => {
-              setIdentityScope('all');
-              const next = { ...userQuery, search: '', status: '', emailVerified: '', email: '', username: '', page: '1' };
-              setUserQuery(next);
-              void runIdentityRequest(buildIdentityListRequest(db, next));
-            }} />
-            <IdentityUsersTable
-              title={identityScope === 'all' ? 'All Identities' : identityScope === 'unverified' ? 'Unverified Identities' : `${formatIdentityLabel(identityScope)} Users`}
-              users={visibleUsers}
-              response={listResponse}
-              durationMs={listDurationMs}
-              selectedIds={selectedUserIds}
-              onSelectedIds={setSelectedUserIds}
-              onPage={(page) => refreshUsers(page, userQuery.perPage)}
-              onPageSize={(pageSize) => refreshUsers(1, pageSize)}
-              onView={loadUserDetails}
-              onBulk={(action) => setBulkModal({ action, status: action === 'status' ? 'active' : '', status_reason: '', purge: false })}
-            />
+    <>
+      <DataBrowserFrame
+        label="Identity"
+        showItemCount={false}
+        items={IDENTITY_VIEWS.map((view) => ({ ...view, count: view.id === identityScope ? totalUsers : undefined }))}
+        selected={identityScope}
+        onSelect={selectIdentityScope}
+        searchPlaceholder="Filter identity views..."
+      >
+        <section aria-label="Identity workspace" className={`data-browser-stack min-w-0 ${activePanel ? 'workspace-query-open' : ''}`}>
+          <div className="shrink-0">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-panel-line bg-slate-50 px-4 py-2">
+              <h4 className="min-w-0 font-mono text-xs font-bold text-slate-900">{currentView.label}</h4>
+              <div className="flex flex-wrap gap-2">
+                <button ref={queryButton} type="button" onClick={() => changePanel('query')} aria-expanded={activePanel === 'query'} aria-controls={activePanel === 'query' ? panelId : undefined} className={activePanel === 'query' ? 'btn-primary' : 'btn-secondary'}>Query</button>
+                <button ref={findButton} type="button" onClick={() => changePanel('find')} aria-expanded={activePanel === 'find'} aria-controls={activePanel === 'find' ? panelId : undefined} className={activePanel === 'find' ? 'btn-primary' : 'btn-secondary'}>Find Identity</button>
+                <WorkspaceActions addLabel="Add Identity" refreshLabel="Refresh Identities" onAdd={() => openIdentityForm()} onRefresh={() => refreshUsers()} />
+              </div>
+            </div>
+            {activePanel === 'query' ? (
+              <WorkspaceQuery
+                id={panelId}
+                title="Identity Query"
+                request={buildIdentityListRequest(db, nextQuery)}
+                onClose={closePanel}
+                onRun={runQuery}
+                onReset={() => setDraft({ ...EMPTY_IDENTITY_QUERY, ...viewFilters(currentView) })}
+                showToast={showToast}
+              >
+                <IdentityQueryFields form={draft} onChange={(patch) => setDraft((current) => ({ ...current, ...patch }))} />
+              </WorkspaceQuery>
+            ) : null}
+            {activePanel === 'find' ? (
+              <WorkspaceQuery id={panelId} title="Exact Identity Lookup" runLabel="Find Identity" resetLabel="Reset" request={lookupRequest} onClose={closePanel} onRun={findIdentity} onReset={() => setLookup(EMPTY_IDENTITY_LOOKUP)} showToast={showToast}>
+                <IdentityLookupForm form={lookup} onChange={setLookup} />
+              </WorkspaceQuery>
+            ) : null}
           </div>
-        </DataBrowserFrame>
-      ) : null}
+          <IdentityUsersTable
+            title="Identities"
+            users={users}
+            response={listResult?.data}
+            durationMs={listResult?.durationMs}
+            selectedIds={selectedUserIds}
+            onSelectedIds={setSelectedUserIds}
+            onPage={(page) => refreshUsers({ ...applied, page })}
+            onPageSize={(perPage) => refreshUsers({ ...applied, page: 1, perPage })}
+            onView={loadUserDetails}
+            onEdit={openIdentityForm}
+            onBulk={(action) => setBulkModal({ action, status: 'active', status_reason: '', purge: false })}
+          />
+        </section>
+      </DataBrowserFrame>
 
-      {mode === 'add' ? (
-        <>
-          <section className="panel">
-            <IdentityPanelHeader title="Add Identity" description="Create an identity profile and optionally attach its first external provider." actionLabel="Create Identity" onAction={submitIdentity} onCopy={copyIdentityRequest} />
-            <IdentityUserForm mode="add" form={userForm} onChange={updateUser} />
-            <IdentityRequestPreview open={requestOpen} onToggle={() => setRequestOpen((value) => !value)} requestText={requestText} />
-          </section>
-          {actionResponse ? <ResponsePanel title="Create Identity Response" data={actionResponse} durationMs={actionDurationMs} /> : null}
-        </>
-      ) : null}
-
-      {mode === 'update' ? (
-        <>
-          {!userForm.user_id || userForm.action !== 'update' ? (
-            <IdentityUpdateLookup value={updateLookupId} onChange={setUpdateLookupId} onLoad={loadIdentityForUpdate} onBrowse={() => setMode('users')} />
-          ) : (
-            <section className="panel">
-              <IdentityPanelHeader title="Update Identity" description={`Editing ${userForm.email || userForm.username || userForm.user_id}. Status and provider lifecycle are managed from the identity detail view.`} actionLabel="Save Changes" onAction={submitIdentity} onCopy={copyIdentityRequest} />
-              <IdentityUserForm mode="update" form={userForm} onChange={updateUser} />
-              <IdentityRequestPreview open={requestOpen} onToggle={() => setRequestOpen((value) => !value)} requestText={requestText} />
-            </section>
-          )}
-          {actionResponse ? <ResponsePanel title="Update Identity Response" data={actionResponse} durationMs={actionDurationMs} /> : null}
-        </>
-      ) : null}
-
-      {mode === 'get' ? (
-        <>
-          <section className="panel">
-            <IdentityPanelHeader title="Get Identity" description="Find one identity by an exact selector, or search names and phone numbers." actionLabel="Find Identity" onAction={findIdentity} onCopy={copyIdentityRequest} />
-            <IdentityLookupForm form={userForm} onChange={updateUser} />
-            <IdentityRequestPreview open={requestOpen} onToggle={() => setRequestOpen((value) => !value)} requestText={requestText} />
-          </section>
-          {getHasResults ? (
-            <IdentityUsersTable
-              title="Search Results"
-              users={users}
-              response={listResponse}
-              durationMs={listDurationMs}
-              selectedIds={selectedUserIds}
-              onSelectedIds={setSelectedUserIds}
-              onPage={(page) => searchIdentities(page, userQuery.perPage)}
-              onPageSize={(pageSize) => searchIdentities(1, pageSize)}
-              onView={loadUserDetails}
-              onBulk={() => {}}
-              hideBulk
-            />
-          ) : null}
-        </>
+      {modal ? (
+        <WorkspaceDialog
+          icon="identity"
+          title={modal.editing ? 'Edit Identity' : 'Add Identity'}
+          subtitle={modal.editing ? <code className="min-w-0 break-all">{modal.form.email || modal.form.username || modal.form.user_id}</code> : 'Store an identity profile and optionally link its first provider.'}
+          submitLabel={modal.editing ? 'Save Changes' : 'Add Identity'}
+          busyLabel={modal.editing ? 'Saving...' : 'Adding...'}
+          onClose={() => setModal(null)}
+          onSubmit={submitIdentity}
+        >
+          <IdentityUserForm form={modal.form} onChange={(patch) => setModal((current) => ({ ...current, form: { ...current.form, ...patch } }))} editing={modal.editing} />
+        </WorkspaceDialog>
       ) : null}
 
       {selectedUserDetails ? (
@@ -4283,13 +3029,8 @@ function IdentityPanel({ db, gateway, runStatusCall, showToast }) {
           details={selectedUserDetails}
           tab={detailTab}
           onTab={setDetailTab}
-          onClose={() => setSelectedUserDetails(null)}
-          onEdit={() => {
-            loadUserIntoForms(selectedUserDetails.item);
-            setSelectedUserDetails(null);
-            setUserAction('update');
-            setMode('update');
-          }}
+          onClose={closeDetails}
+          onEdit={() => openIdentityForm(selectedUserDetails.item)}
           providerForm={providerForm}
           onProviderChange={updateProvider}
           onLinkProvider={() => manageProvider('link')}
@@ -4307,84 +3048,37 @@ function IdentityPanel({ db, gateway, runStatusCall, showToast }) {
           modal={bulkModal}
           selectedCount={selectedUserIds.length}
           onChange={(patch) => setBulkModal((prev) => ({ ...prev, ...patch }))}
-          onClose={() => setBulkModal(null)}
+          onClose={() => {
+            setBulkModal(null);
+            if (bulkModal.partial) void refreshUsers();
+          }}
           onSubmit={runBulkAction}
         />
       ) : null}
-    </section>
-  );
-}
-
-function IdentityPanelHeader({ title, description, actionLabel, onAction, onCopy }) {
-  return (
-    <div className="panel-header-row">
-      <div>
-        <h3 className="text-sm font-semibold text-slate-950">{title}</h3>
-        <p className="mt-1 text-xs text-slate-500">{description}</p>
-      </div>
-      <div className="flex flex-wrap gap-2">
-        <button type="button" onClick={onCopy} className="btn-secondary">Copy Request</button>
-        <button type="button" onClick={onAction} className="btn-primary">{actionLabel}</button>
-      </div>
-    </div>
-  );
-}
-
-function IdentityRequestPreview({ open, onToggle, requestText }) {
-  return (
-    <CollapsiblePanel title="Request Preview" description="Exact gateway request generated from this form." open={open} onToggle={onToggle}>
-      <div className="p-4"><JsonEditor value={requestText} onChange={() => {}} minHeight="220px" readOnly /></div>
-    </CollapsiblePanel>
-  );
-}
-
-function IdentityUpdateLookup({ value, onChange, onLoad, onBrowse }) {
-  return (
-    <section className="panel">
-      <div className="panel-header">
-        <h3 className="text-sm font-semibold text-slate-950">Choose An Identity To Update</h3>
-        <p className="mt-1 text-xs text-slate-500">Open an identity from Browse and choose Edit, or load it directly by id.</p>
-      </div>
-      <div className="grid gap-4 p-5 md:grid-cols-[minmax(0,1fr)_auto] md:items-end">
-        <Field label="Identity Id" value={value} onChange={onChange} placeholder="Dashless UUID" />
-        <div className="flex gap-2">
-          <button type="button" onClick={onBrowse} className="btn-secondary">Browse Identities</button>
-          <button type="button" onClick={onLoad} className="btn-primary">Load Identity</button>
-        </div>
-      </div>
-    </section>
+    </>
   );
 }
 
 function IdentityLookupForm({ form, onChange }) {
   return (
-    <div className="space-y-4 p-4">
-      <div>
-        <h4 className="text-xs font-semibold uppercase tracking-wide text-slate-500">Local Identity</h4>
-        <p className="mt-1 text-xs text-slate-400">Use one exact selector, or search by a person's name or phone number.</p>
-      </div>
-      <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
-        <Field label="Identity Id" value={form.user_id} onChange={(user_id) => onChange({ user_id, lookup_search: '', provider: '', provider_user_id: '' })} placeholder="Dashless UUID" />
-        <Field label="Email" value={form.email} onChange={(email) => onChange({ email, lookup_search: '', provider: '', provider_user_id: '' })} placeholder="user@example.com" />
-        <Field label="Username" value={form.username} onChange={(username) => onChange({ username, lookup_search: '', provider: '', provider_user_id: '' })} placeholder="username" />
-        <Field label="Name Or Phone" value={form.lookup_search} onChange={(lookup_search) => onChange({ lookup_search, user_id: '', email: '', username: '', provider: '', provider_user_id: '' })} placeholder="Ada or +1555..." />
-      </div>
-      <div className="border-t border-slate-200 pt-4">
-        <h4 className="text-xs font-semibold uppercase tracking-wide text-slate-500">External Provider Identity</h4>
-      </div>
-      <div className="grid gap-3 md:grid-cols-2">
-        <IdentityProviderSelect value={form.provider} onChange={(provider) => onChange({ provider, user_id: '', email: '', username: '', lookup_search: '' })} label="Provider" allowEmpty />
-        <Field label="Provider User Id" value={form.provider_user_id} onChange={(provider_user_id) => onChange({ provider_user_id, user_id: '', email: '', username: '', lookup_search: '' })} placeholder="External stable id" />
+    <div className="sqlite-query-builder space-y-2">
+      <p className="text-xs text-muted">Use one exact selector, or a provider and its user ID. For a name or phone number, use Query.</p>
+      <div className="workspace-query-fields">
+        <Field label="Identity ID" value={form.user_id} onChange={(user_id) => onChange({ ...EMPTY_IDENTITY_LOOKUP, user_id })} placeholder="Dashless UUID" />
+        <Field label="Email" value={form.email} onChange={(email) => onChange({ ...EMPTY_IDENTITY_LOOKUP, email })} placeholder="user@example.com" />
+        <Field label="Username" value={form.username} onChange={(username) => onChange({ ...EMPTY_IDENTITY_LOOKUP, username })} placeholder="username" />
+        <IdentityProviderSelect value={form.provider} onChange={(provider) => onChange({ ...EMPTY_IDENTITY_LOOKUP, provider, provider_user_id: form.provider_user_id })} allowEmpty emptyLabel="Select Provider" />
+        <Field label="Provider User ID" value={form.provider_user_id} onChange={(provider_user_id) => onChange({ ...EMPTY_IDENTITY_LOOKUP, provider: form.provider, provider_user_id })} placeholder="External ID" />
       </div>
     </div>
   );
 }
 
-function IdentityBrowseToolbar({ form, onChange, onRun, onReset }) {
+function IdentityQueryFields({ form, onChange }) {
   return (
-    <section className="panel p-4">
-      <div className="grid gap-3 lg:grid-cols-[minmax(240px,1fr)_minmax(170px,0.35fr)_auto] lg:items-end">
-        <Field label="Find Identities" value={form.search} onChange={(value) => onChange({ search: value })} placeholder="Id, email, name, username, or phone" />
+    <div className="sqlite-query-builder">
+      <div className="workspace-query-fields">
+        <Field label="Search" value={form.search} onChange={(search) => onChange({ search })} placeholder="ID, email, name, username, or phone" />
         <label className="block">
           <span className="field-label">Status</span>
           <select value={form.status} onChange={(event) => onChange({ status: event.target.value })} className="field-input">
@@ -4392,31 +3086,23 @@ function IdentityBrowseToolbar({ form, onChange, onRun, onReset }) {
             {identityStatuses.map((status) => <option key={status} value={status}>{formatIdentityLabel(status)}</option>)}
           </select>
         </label>
-        <div className="flex gap-2">
-          <button type="button" onClick={onRun} className="btn-primary">Search</button>
-          <button type="button" onClick={onReset} className="btn-secondary">Reset</button>
-        </div>
+        <label className="block">
+          <span className="field-label">Email Verification</span>
+          <select value={String(form.emailVerified)} onChange={(event) => onChange({ emailVerified: event.target.value === '' ? '' : event.target.value === 'true' })} className="field-input">
+            <option value="">Any</option>
+            <option value="true">Verified</option>
+            <option value="false">Unverified</option>
+          </select>
+        </label>
+        <Field label="Sort" value={form.sort} onChange={(sort) => onChange({ sort })} placeholder="created_at desc" />
+        <Field label="Exact Email" value={form.email} onChange={(email) => onChange({ email })} placeholder="user@example.com" />
+        <Field label="Exact Username" value={form.username} onChange={(username) => onChange({ username })} placeholder="username" />
       </div>
-    </section>
+    </div>
   );
 }
 
-function IdentitySubnav({ mode, onMode, totalUsers, onRefreshUsers }) {
-  return (
-    <DataBrowserTabs
-      label="Identity"
-      tabs={identityModes.map((item) => ({
-        ...item,
-        label: `${item.label}${item.id === 'users' && Number.isFinite(Number(totalUsers)) ? ` (${formatNumber(totalUsers)})` : ''}`
-      }))}
-      active={mode}
-      onChange={onMode}
-      actions={mode === 'users' ? <button onClick={onRefreshUsers} className="btn-secondary">Refresh Identities</button> : null}
-    />
-  );
-}
-
-function IdentityUsersTable({ title = 'Latest Identities', users, response, durationMs, selectedIds, onSelectedIds, onPage, onPageSize, onView, onBulk, hideBulk = false }) {
+function IdentityUsersTable({ title, users, response, durationMs, selectedIds, onSelectedIds, onPage, onPageSize, onView, onEdit, onBulk }) {
   const pagination = response?.data?.pagination || {};
   const allSelected = users.length > 0 && users.every((user) => selectedIds.includes(user.id));
 
@@ -4439,11 +3125,11 @@ function IdentityUsersTable({ title = 'Latest Identities', users, response, dura
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
-          {!hideBulk ? <select value="" onChange={(event) => event.target.value && onBulk(event.target.value)} disabled={!selectedIds.length} className="field-input h-9 w-48 py-1 text-xs">
+          <select aria-label="Bulk Actions" value="" onChange={(event) => event.target.value && onBulk(event.target.value)} disabled={!selectedIds.length} className="field-input h-9 w-48 py-1 text-xs">
             <option value="">Bulk Actions</option>
             <option value="status">Update Status</option>
             <option value="delete">Delete Selected</option>
-          </select> : null}
+          </select>
         </div>
       </div>
       <div className="data-browser-table-scroll p-4">
@@ -4451,7 +3137,7 @@ function IdentityUsersTable({ title = 'Latest Identities', users, response, dura
           <table className="data-grid min-w-[1240px]">
             <thead>
               <tr>
-                <th className="data-grid-head w-10"><input type="checkbox" checked={allSelected} onChange={(event) => toggleAll(event.target.checked)} /></th>
+                <th className="data-grid-head w-10"><input type="checkbox" aria-label="Select all users on this page" checked={allSelected} onChange={(event) => toggleAll(event.target.checked)} /></th>
                 <th className="data-grid-head">#</th>
                 <th className="data-grid-head">Id</th>
                 <th className="data-grid-head">Email</th>
@@ -4463,13 +3149,13 @@ function IdentityUsersTable({ title = 'Latest Identities', users, response, dura
                 <th className="data-grid-head">Password Change</th>
                 <th className="data-grid-head">Last Login</th>
                 <th className="data-grid-head">Created</th>
-                <th className="data-grid-head sticky right-0 text-right">Actions</th>
+                <th className="data-grid-head sticky right-0 z-30 text-right">Actions</th>
               </tr>
             </thead>
             <tbody>
               {users.map((user, index) => (
                 <tr key={user.id || index} className="odd:bg-white even:bg-slate-50">
-                  <td className="data-grid-cell"><input type="checkbox" checked={selectedIds.includes(user.id)} onChange={(event) => toggleOne(user.id, event.target.checked)} /></td>
+                  <td className="data-grid-cell"><input type="checkbox" aria-label={`Select ${identityDisplayName(user)}`} checked={selectedIds.includes(user.id)} onChange={(event) => toggleOne(user.id, event.target.checked)} /></td>
                   <td className="data-grid-cell">{Number(response?.data?.offset || 0) + index + 1}</td>
                   <td className="data-grid-cell font-mono" title={user.id}>{truncateMiddle(user.id, 10, 8)}</td>
                   <td className="data-grid-cell">{user.email || '-'}</td>
@@ -4485,8 +3171,11 @@ function IdentityUsersTable({ title = 'Latest Identities', users, response, dura
                   </td>
                   <td className="data-grid-cell">{user.last_login_at || '-'}</td>
                   <td className="data-grid-cell">{user.created_at || '-'}</td>
-                  <td className="sticky right-0 border-b border-l border-slate-200 bg-inherit px-3 py-2 text-right">
-                    <button type="button" onClick={() => onView(user)} className="btn-label">View</button>
+                  <td className="sticky right-0 z-10 w-px border-b border-l border-slate-200 bg-inherit px-3 py-2">
+                    <div className="flex justify-end gap-2">
+                      <button type="button" onClick={() => onView(user)} className="btn-label-secondary">View</button>
+                      <button type="button" onClick={() => onEdit(user)} className="btn-label">Edit</button>
+                    </div>
                   </td>
                 </tr>
               ))}
@@ -4510,31 +3199,28 @@ function IdentityUsersTable({ title = 'Latest Identities', users, response, dura
 function IdentityBulkModal({ modal, selectedCount, onChange, onClose, onSubmit }) {
   const isStatus = modal.action === 'status';
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 p-4">
-      <div className="w-full max-w-lg rounded-md border border-slate-300 bg-white shadow-2xl">
-        <div className="flex items-start justify-between gap-3 border-b border-slate-200 px-5 py-4">
-          <div>
-            <h3 className="text-lg font-semibold text-slate-950">{isStatus ? 'Update Selected Status' : 'Delete Selected Users'}</h3>
-            <p className="text-sm text-slate-500">{selectedCount} selected user{selectedCount === 1 ? '' : 's'}</p>
-          </div>
-          <button type="button" onClick={onClose} className="modal-close" aria-label="Close Identity Action" title="Close"><span aria-hidden="true">&times;</span></button>
-        </div>
-        <div className="space-y-3 p-5">
-          {isStatus ? <IdentityStatusSelect value={modal.status} onChange={(status) => onChange({ status })} label="New Status" /> : null}
-          <Field label="Reason" value={modal.status_reason} onChange={(value) => onChange({ status_reason: value })} placeholder="optional" />
-          {!isStatus ? (
-            <label className="flex items-center gap-2 rounded-md border border-rose-200 bg-rose-50 px-3 py-2 text-sm font-semibold text-rose-700">
-              <input type="checkbox" checked={modal.purge} onChange={(event) => onChange({ purge: event.target.checked })} />
-              Purge: hard-delete identity records
-            </label>
-          ) : null}
-        </div>
-        <div className="flex justify-end gap-2 border-t border-slate-200 px-5 py-4">
-          <button onClick={onClose} className="btn-secondary">Cancel</button>
-          <button onClick={onSubmit} className={isStatus ? 'btn-primary' : 'btn-danger'}>{isStatus ? 'Update Status' : 'Delete Users'}</button>
-        </div>
-      </div>
-    </div>
+    <WorkspaceDialog
+      icon="identity"
+      title={isStatus ? 'Update Selected Status' : 'Delete Selected Users'}
+      subtitle={`${selectedCount} selected ${selectedCount === 1 ? 'user' : 'users'}`}
+      submitLabel={isStatus ? 'Update Status' : modal.purge ? 'Purge Users' : 'Soft Delete Users'}
+      busyLabel={isStatus ? 'Updating...' : 'Deleting...'}
+      onClose={onClose}
+      onSubmit={() => {
+        if (!isStatus && !window.confirm(`${modal.purge ? 'Permanently purge' : 'Soft delete'} ${selectedCount} selected ${selectedCount === 1 ? 'user' : 'users'}?`)) return;
+        return onSubmit();
+      }}
+      canSubmit={selectedCount > 0}
+    >
+      {isStatus ? <IdentityStatusSelect value={modal.status} onChange={(status) => onChange({ status })} label="New Status" /> : null}
+      <Field label="Reason" value={modal.status_reason} onChange={(status_reason) => onChange({ status_reason })} placeholder="Optional" />
+      {!isStatus ? (
+        <label className="flex items-center gap-2 rounded-md border border-rose-200 bg-rose-50 px-3 py-2 text-sm font-semibold text-rose-700">
+          <input type="checkbox" checked={modal.purge} onChange={(event) => onChange({ purge: event.target.checked })} />
+          Purge: permanently delete identity records
+        </label>
+      ) : null}
+    </WorkspaceDialog>
   );
 }
 
@@ -4544,7 +3230,7 @@ function IdentityUserDetailPanel({ details, tab, onTab, onClose, onEdit, provide
   const events = details.events || [];
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 p-4">
-      <section className="flex max-h-[92vh] w-full max-w-5xl flex-col overflow-hidden rounded-md border border-slate-300 bg-white shadow-2xl">
+      <section role="dialog" aria-modal="true" aria-label="Identity Details" className="flex max-h-[92vh] w-full max-w-5xl flex-col overflow-hidden rounded-md border border-slate-300 bg-white">
         <div className="border-b border-slate-200 px-5 py-4">
           <div className="flex items-start justify-between gap-3">
             <div className="min-w-0">
@@ -4734,61 +3420,56 @@ function PaginationBar({ page, perPage, totalPages, count, totalItems, onPage, o
   );
 }
 
-function IdentityUserForm({ mode, form, onChange }) {
-  const isAdd = mode === 'add';
-  return (
-    <div className="space-y-6 p-5">
-      <div>
-        <h4 className="text-xs font-semibold uppercase tracking-wide text-slate-500">Identity Profile</h4>
-        <p className="mt-1 text-xs text-slate-400">Kokoa stores identity metadata; authentication remains in the application layer.</p>
-      </div>
-      <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
-        <Field label="Identity Id" value={form.user_id} onChange={(user_id) => onChange({ user_id })} placeholder={isAdd ? 'Optional; UUID generated when empty' : 'Identity id'} disabled={!isAdd} />
-        <Field label="Email" value={form.email} onChange={(email) => onChange({ email })} placeholder="user@example.com" />
-        <Field label="Username" value={form.username} onChange={(username) => onChange({ username })} placeholder="username" />
-        <Field label="Phone" value={form.phone} onChange={(phone) => onChange({ phone })} placeholder="+15551234567" />
-        <Field label="First Name" value={form.first_name} onChange={(first_name) => onChange({ first_name })} placeholder="Ada" />
-        <Field label="Last Name" value={form.last_name} onChange={(last_name) => onChange({ last_name })} placeholder="Lovelace" />
-        <Field label="Profile Photo" value={form.profile_photo} onChange={(profile_photo) => onChange({ profile_photo })} placeholder="https://..., s3://..., or file id" />
-      </div>
-      <label className="flex max-w-xl items-start gap-3 rounded-md border border-slate-200 bg-slate-50 px-4 py-3">
-        <input
-          type="checkbox"
-          checked={!!form.requires_password_change}
-          onChange={(event) => onChange({ requires_password_change: event.target.checked })}
-          className="mt-0.5"
-        />
-        <span>
-          <span className="block text-sm font-semibold text-slate-900">Require Password Change</span>
-          <span className="mt-0.5 block text-xs text-slate-500">Signals the application to require a new password on the user's next password-authenticated session.</span>
-        </span>
-      </label>
+function IdentityUserForm({ form, onChange, editing }) {
+  const dataId = useId();
 
-      {isAdd ? (
+  return (
+    <>
+      {editing ? <div className="sqlite-row-keys"><span className="field-label mb-0">Identity ID</span><code className="min-w-0 break-all text-xs font-semibold">{form.user_id}</code></div> : null}
+      <section className="space-y-2.5">
+        <h4 className="field-label">Identity Profile</h4>
+        <div className="sqlite-row-fields">
+          <Field label="Email" value={form.email} onChange={(email) => onChange({ email })} placeholder="user@example.com" />
+          <Field label="Username" value={form.username} onChange={(username) => onChange({ username })} placeholder="username" />
+          <Field label="First Name" value={form.first_name} onChange={(first_name) => onChange({ first_name })} placeholder="Ada" />
+          <Field label="Last Name" value={form.last_name} onChange={(last_name) => onChange({ last_name })} placeholder="Lovelace" />
+          <Field label="Phone" value={form.phone} onChange={(phone) => onChange({ phone })} placeholder="+15551234567" />
+          {!editing ? <Field label="Identity ID (Optional)" value={form.user_id} onChange={(user_id) => onChange({ user_id })} placeholder="Generated when omitted" /> : null}
+          <Field label="Profile Photo" value={form.profile_photo} onChange={(profile_photo) => onChange({ profile_photo })} placeholder="URL or file ID" className="sm:col-span-2" />
+        </div>
+        <label className="sqlite-row-keys">
+          <input type="checkbox" checked={!!form.requires_password_change} onChange={(event) => onChange({ requires_password_change: event.target.checked })} className="mt-0.5" />
+          <span>
+            <span className="block text-sm font-semibold text-slate-900">Require Password Change</span>
+            <span className="block text-xs text-muted">Signals that the application should prompt for a new password at the next password login.</span>
+          </span>
+        </label>
+      </section>
+
+      {!editing ? (
         <>
-          <div className="border-t border-slate-200 pt-5">
-            <h4 className="text-xs font-semibold uppercase tracking-wide text-slate-500">Initial Status</h4>
-          </div>
-          <div className="grid gap-3 md:grid-cols-2">
-            <IdentityStatusSelect value={form.status} onChange={(status) => onChange({ status })} />
-            <Field label="Status Reason" value={form.status_reason} onChange={(status_reason) => onChange({ status_reason })} placeholder="Optional" />
-          </div>
-          <div className="border-t border-slate-200 pt-5">
-            <h4 className="text-xs font-semibold uppercase tracking-wide text-slate-500">External Provider</h4>
-            <p className="mt-1 text-xs text-slate-400">Optional. Link the first provider while creating the identity.</p>
-          </div>
-          <div className="grid gap-3 md:grid-cols-2">
-            <IdentityProviderSelect value={form.provider} onChange={(provider) => onChange({ provider })} allowEmpty emptyLabel="No Provider" />
-            <Field label="Provider User Id" value={form.provider_user_id} onChange={(provider_user_id) => onChange({ provider_user_id })} placeholder="External stable id" />
-          </div>
+          <section className="space-y-2.5 border-t border-panel-line pt-3">
+            <h4 className="field-label">Initial Status</h4>
+            <div className="sqlite-row-fields">
+              <IdentityStatusSelect value={form.status} onChange={(status) => onChange({ status })} />
+              <Field label="Status Reason" value={form.status_reason} onChange={(status_reason) => onChange({ status_reason })} placeholder="Optional" />
+            </div>
+          </section>
+          <section className="space-y-2.5 border-t border-panel-line pt-3">
+            <h4 className="field-label">External Provider (Optional)</h4>
+            <div className="sqlite-row-fields">
+              <IdentityProviderSelect value={form.provider} onChange={(provider) => onChange({ provider })} allowEmpty emptyLabel="No Provider" />
+              <Field label="Provider User ID" value={form.provider_user_id} onChange={(provider_user_id) => onChange({ provider_user_id })} placeholder="External ID" />
+            </div>
+          </section>
         </>
       ) : null}
 
-      <div className="border-t border-slate-200 pt-5">
-        <div className="field-label">Application Data JSON</div>
-        <JsonEditor value={form.dataText} onChange={(dataText) => onChange({ dataText })} minHeight="180px" />
-      </div>
-    </div>
+      <section className="space-y-2.5 border-t border-panel-line pt-3">
+        <label htmlFor={dataId} className="field-label">Application Data JSON</label>
+        <JsonEditor id={dataId} value={form.dataText} onChange={(dataText) => onChange({ dataText })} minHeight="100px" className="sqlite-query-textarea" />
+      </section>
+    </>
   );
 }
 
@@ -4801,112 +3482,43 @@ function IdentitySummaryRow({ label, value }) {
   );
 }
 
-function buildIdentityRequest(db, mode, userAction, providerAction, userForm, statusForm, tokenForm, providerForm, userQuery) {
-  if (mode === 'users') return buildIdentityListRequest(db, userQuery);
-  if (mode === 'get') {
-    const search = userFormValue(userForm.lookup_search);
-    if (search) {
-      return { db, operation: 'user_query', payload: { search, page: 1, per_page: 25 } };
-    }
-    return {
-      db,
-      operation: 'user_get',
-      payload: cleanPayload({
-        user_id: userFormValue(userForm.user_id),
-        email: userFormValue(userForm.email),
-        username: userFormValue(userForm.username),
-        provider: userFormValue(userForm.provider),
-        provider_user_id: userFormValue(userForm.provider_user_id)
-      })
-    };
-  }
-  if (mode === 'status') {
-    return {
-      db,
-      operation: 'user_update_status',
-      payload: cleanPayload({
-        user_id: userFormValue(statusForm.user_id),
-        status: userFormValue(statusForm.status),
-        status_reason: userFormValue(statusForm.status_reason),
-        status_expires_in: parseOptionalInt(statusForm.status_expires_in),
-        status_expires_at: userFormValue(statusForm.status_expires_at),
-        status_next: userFormValue(statusForm.status_next),
-        status_next_reason: userFormValue(statusForm.status_next_reason),
-        changed_by: userFormValue(statusForm.changed_by)
-      })
-    };
-  }
-  if (mode === 'token') {
-    return {
-      db,
-      operation: 'user_create_token',
-      payload: cleanPayload({
-        user_id: userFormValue(tokenForm.user_id),
-        kind: userFormValue(tokenForm.kind),
-        token_hash: userFormValue(tokenForm.token_hash),
-        expires_in: parseOptionalInt(tokenForm.expires_in),
-        expires_at: userFormValue(tokenForm.expires_at),
-        allow_multi: tokenForm.allow_multi || undefined,
-        data: parseJsonObjectOrEmpty(tokenForm.dataText)
-      })
-    };
-  }
-  if (mode === 'provider') {
-    if (providerAction === 'get') {
-      return { db, operation: 'user_get', payload: cleanPayload({ provider: userFormValue(providerForm.provider), provider_user_id: userFormValue(providerForm.provider_user_id) }) };
-    }
-    if (providerAction === 'unlink') {
-      return { db, operation: 'user_unlink_provider', payload: cleanPayload({ user_id: userFormValue(providerForm.user_id), provider: userFormValue(providerForm.provider), provider_user_id: userFormValue(providerForm.provider_user_id) }) };
-    }
-    return {
-      db,
-      operation: 'user_link_provider',
-      payload: cleanPayload({
-        user_id: userFormValue(providerForm.user_id),
-        provider: userFormValue(providerForm.provider),
-        provider_user_id: userFormValue(providerForm.provider_user_id),
-        email: userFormValue(providerForm.email),
-        data: parseJsonObjectOrEmpty(providerForm.dataText)
-      })
-    };
-  }
-  if (userAction === 'delete') {
-    return { db, operation: 'user_delete', payload: cleanPayload({ user_id: userFormValue(userForm.user_id), status_reason: userFormValue(userForm.status_reason), purge: userForm.purge || undefined }) };
-  }
-  if (userAction === 'update') {
-    return {
-      db,
-      operation: 'user_update',
-      payload: cleanPayload({
-        user_id: userFormValue(userForm.user_id),
-        email: userFormValue(userForm.email),
-        username: userFormValue(userForm.username),
-        phone: userFormValue(userForm.phone),
-        first_name: userFormValue(userForm.first_name),
-        last_name: userFormValue(userForm.last_name),
-        profile_photo: userFormValue(userForm.profile_photo),
-        requires_password_change: !!userForm.requires_password_change,
-        data: parseJsonObjectOrEmpty(userForm.dataText)
-      })
-    };
-  }
+function buildIdentityProfileRequest(db, form, editing, data) {
   return {
     db,
-    operation: 'user_create',
+    operation: editing ? 'user_update' : 'user_create',
     payload: cleanPayload({
-      user_id: userFormValue(userForm.user_id),
-      email: userFormValue(userForm.email),
-      username: userFormValue(userForm.username),
-      phone: userFormValue(userForm.phone),
-      first_name: userFormValue(userForm.first_name),
-      last_name: userFormValue(userForm.last_name),
-      profile_photo: userFormValue(userForm.profile_photo),
-      status: userFormValue(userForm.status),
-      status_reason: userFormValue(userForm.status_reason),
-      requires_password_change: !!userForm.requires_password_change,
-      provider: userFormValue(userForm.provider),
-      provider_user_id: userFormValue(userForm.provider_user_id),
-      data: parseJsonObjectOrEmpty(userForm.dataText)
+      user_id: userFormValue(form.user_id),
+      email: userFormValue(form.email),
+      username: userFormValue(form.username),
+      phone: userFormValue(form.phone),
+      first_name: userFormValue(form.first_name),
+      last_name: userFormValue(form.last_name),
+      profile_photo: userFormValue(form.profile_photo),
+      requires_password_change: !!form.requires_password_change,
+      data,
+      ...(!editing ? {
+        status: userFormValue(form.status),
+        status_reason: userFormValue(form.status_reason),
+        provider: userFormValue(form.provider),
+        provider_user_id: userFormValue(form.provider_user_id)
+      } : {})
+    })
+  };
+}
+
+function buildIdentityStatusRequest(db, form) {
+  return {
+    db,
+    operation: 'user_update_status',
+    payload: cleanPayload({
+      user_id: userFormValue(form.user_id),
+      status: userFormValue(form.status),
+      status_reason: userFormValue(form.status_reason),
+      status_expires_in: parseOptionalInt(form.status_expires_in),
+      status_expires_at: userFormValue(form.status_expires_at),
+      status_next: userFormValue(form.status_next),
+      status_next_reason: userFormValue(form.status_next_reason),
+      changed_by: userFormValue(form.changed_by)
     })
   };
 }
@@ -4921,6 +3533,7 @@ function buildIdentityListRequest(db, userQuery) {
       email_verified: userQuery.emailVerified === false ? false : userQuery.emailVerified === true ? true : undefined,
       email: userFormValue(userQuery.email),
       username: userFormValue(userQuery.username),
+      sort: userFormValue(userQuery.sort),
       page: parseOptionalInt(userQuery.page) || 1,
       per_page: parseOptionalInt(userQuery.perPage) || 25
     })
@@ -4939,18 +3552,21 @@ function userFormValue(value) {
 }
 
 function SQLiteDbPanel({ db, gateway, runStatusCall, showToast }) {
-  const [sqlMode, setSqlMode] = useState('data');
   const [tables, setTables] = useState([]);
   const [activeTable, setActiveTable] = useState('');
   const [sql, setSql] = useState('SELECT name FROM sqlite_master WHERE type = "table" ORDER BY name;');
   const [paramsText, setParamsText] = useState('[]');
   const [response, setResponse] = useState(null);
   const [durationMs, setDurationMs] = useState(null);
+  const [tableResult, setTableResult] = useState(null);
+  const [structure, setStructure] = useState(null);
+  const structureId = useId();
   const [rowModal, setRowModal] = useState(null);
   const [insertModal, setInsertModal] = useState(null);
   const [createOpen, setCreateOpen] = useState(false);
-  const [queryWizardOpen, setQueryWizardOpen] = useState(true);
-  const [sqlRequestOpen, setSqlRequestOpen] = useState(true);
+  const [activePanel, setActivePanel] = useState(null);
+  const sqlQueryId = useId();
+  const queryButtonRef = useRef(null);
   const [queryWizard, setQueryWizard] = useState({
     table: '',
     columns: '*',
@@ -4959,9 +3575,12 @@ function SQLiteDbPanel({ db, gateway, runStatusCall, showToast }) {
     limit: '100'
   });
   const rows = bestRows(response);
+  const queryOpen = activePanel === 'query';
+  const structureOpen = activePanel === 'structure' && Boolean(activeTable && structure?.table === activeTable);
+  const activeTableResult = tableResult?.table === activeTable ? tableResult : null;
 
   useEffect(() => {
-    if (db) void refreshTables();
+    if (db) void refreshTables('initial');
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [db]);
 
@@ -4971,86 +3590,94 @@ function SQLiteDbPanel({ db, gateway, runStatusCall, showToast }) {
     return { data, durationMs: performance.now() - startedAt };
   }
 
-  async function refreshTables() {
+  async function refreshTables(mode = 'refresh') {
     if (!db) return;
-    await runStatusCall(async () => {
-      const { data, durationMs: ms } = await timed({ db, operation: 'sql_list_tables', payload: {} });
-      const items = extractArray(data, ['data.items', 'items']);
-      setTables(items);
-      setResponse(data);
-      setDurationMs(ms);
-      if (!activeTable && items[0]?.name) setActiveTable(items[0].name);
-      if (!queryWizard.table && items[0]?.name) setQueryWizard((prev) => ({ ...prev, table: items[0].name }));
-      return data;
-    });
+    const result = await runStatusCall(() => timed({ db, operation: 'sql_list_tables', payload: {} }));
+    if (!result) return;
+    const items = extractArray(result.data, ['data.items', 'items']);
+    setTables(items);
+    if (mode === 'initial' && items[0]?.name) {
+      await browseTable(items[0].name);
+    } else if (mode === 'all' || !items.some((item) => item.name === activeTable)) {
+      setActiveTable('');
+      setResponse(result.data);
+      setDurationMs(result.durationMs);
+      setTableResult(null);
+    }
   }
 
-  async function executeSql(nextSql = sql, nextParamsText = paramsText) {
+  async function executeSql(nextSql = sql, nextParamsText = paramsText, resultSource = null, confirmation) {
     if (!db) return showToast('Select a DB first', true);
-    if (isDangerousSql(nextSql) && !window.confirm('This SQL may delete data or drop a table. Continue?')) return;
+    const warning = confirmation || (isDangerousSql(nextSql) ? 'This SQL may delete data or drop a table. Continue?' : '');
+    if (warning && !window.confirm(warning)) return;
     const [params, error] = tryParseJson(nextParamsText || '[]', []);
     if (error || !Array.isArray(params)) return showToast('Params must be a JSON array', true);
-    await runStatusCall(async () => {
-      const { data, durationMs: ms } = await timed({ db, operation: 'sql_execute', payload: { sql: nextSql, params } });
-      setSql(nextSql);
-      setParamsText(pretty(params));
+    setSql(nextSql);
+    setParamsText(pretty(params));
+    return runStatusCall(async () => {
+      const { data, durationMs: ms } = await timed({ db, operation: 'sql_execute', payload: { sql: nextSql, params, commit: true } });
       setResponse(data);
       setDurationMs(ms);
+      setTableResult(resultSource);
       return data;
     });
   }
 
-  async function browseTable(table) {
+  async function browseTable(table, dump = false) {
     const name = table || activeTable;
     if (!name) return;
     setActiveTable(name);
     setQueryWizard((prev) => ({ ...prev, table: name }));
-    await executeSql(`SELECT rowid AS __rowid, * FROM ${quoteIdent(name)} LIMIT 100;`, '[]');
+    const schema = await runStatusCall(() => loadTableSchema(name));
+    if (!schema) return;
+    const source = sqlTableResultSource(name, schema);
+    const columns = source.rowIdAlias ? `*, ${quoteIdent(source.rowIdColumn)} AS ${quoteIdent(source.rowIdAlias)}` : '*';
+    await executeSql(`SELECT ${columns} FROM ${quoteIdent(name)}${dump ? '' : ' LIMIT 100'};`, '[]', source);
   }
 
   async function selectSqlObject(value) {
+    setStructure(null);
+    setActivePanel((panel) => panel === 'structure' ? null : panel);
     if (value === '__all') {
       setActiveTable('');
-      await refreshTables();
+      await refreshTables('all');
       return;
     }
-    if (sqlMode === 'structure') await structureTable(value);
-    else await browseTable(value);
+    await browseTable(value);
   }
 
   async function dumpTable(table) {
-    const name = table || activeTable;
-    if (!name) return;
-    setActiveTable(name);
-    await executeSql(`SELECT rowid AS __rowid, * FROM ${quoteIdent(name)};`, '[]');
+    await browseTable(table, true);
   }
 
-  async function structureTable(table) {
-    const name = table || activeTable;
-    if (!name) return;
-    setActiveTable(name);
-    await runStatusCall(async () => {
-      const { data, durationMs: ms } = await timed({ db, operation: 'sql_get_table_schema', payload: { table: name } });
-      setResponse(data);
-      setDurationMs(ms);
-      return data;
-    });
+  async function toggleStructure() {
+    if (!activeTable) return;
+    if (structureOpen) {
+      setActivePanel(null);
+      setStructure(null);
+      return;
+    }
+    const request = { table: activeTable };
+    setStructure(request);
+    setActivePanel('structure');
+    const result = await runStatusCall(() => timed({
+      db, operation: 'sql_get_table_schema', payload: { table: request.table }
+    }));
+    setStructure((current) => current === request
+      ? { table: request.table, result, loaded: true }
+      : current);
+  }
+
+  function toggleQuery() {
+    setActivePanel((panel) => panel === 'query' ? null : 'query');
+    setStructure(null);
   }
 
   async function deleteAllRows(table) {
     const name = table || activeTable;
     if (!name) return;
-    if (!window.confirm(`Delete all rows from ${name}? This cannot be undone.`)) return;
-    await executeSql(`DELETE FROM ${quoteIdent(name)};`, '[]');
-    await browseTable(name);
-  }
-
-  async function dropTable(table) {
-    const name = table || activeTable;
-    if (!name) return;
-    if (!window.confirm(`Drop table ${name}? This deletes the table and all contents.`)) return;
-    await executeSql(`DROP TABLE ${quoteIdent(name)};`, '[]');
-    await refreshTables();
+    const result = await executeSql(`DELETE FROM ${quoteIdent(name)};`, '[]', null, `Delete all rows from ${name}? This cannot be undone.`);
+    if (result) await browseTable(name);
   }
 
   async function loadTableSchema(table) {
@@ -5072,23 +3699,37 @@ function SQLiteDbPanel({ db, gateway, runStatusCall, showToast }) {
   }
 
   async function createTable(statement) {
-    if (!statement.trim()) return showToast('CREATE TABLE SQL is required', true);
-    await executeSql(statement, '[]');
+    if (!/^CREATE\s+TABLE\b/i.test(statement.trim())) return 'Enter a CREATE TABLE statement.';
+    const result = await executeSql(statement, '[]');
+    if (!result) return 'The table could not be created. Check the SQL or choose a different table name.';
     setCreateOpen(false);
     await refreshTables();
   }
 
   async function saveRowEdit() {
-    if (!rowModal?.table || rowModal.rowid === undefined || rowModal.rowid === null) return;
-    const entries = rowModal.schema
-      .filter((column) => !column.isPrimaryKey)
-      .map((column) => [column.name, coerceSqlFormValue(rowModal.values[column.name], column)])
-      .filter(([, value]) => value !== undefined);
-    if (!entries.length) return showToast('No editable columns found', true);
+    if (!rowModal) return;
+    const changed = rowModal.schema.filter((column) => !column.isPrimaryKey
+      && rowModal.values[column.name] !== rowModal.originalValues[column.name]);
+    if (!changed.length) return 'Change at least one value before saving.';
+    const missing = changed.find((column) => column.required && rowModal.values[column.name] === '');
+    if (missing) return `${missing.name} cannot be cleared.`;
+    const entries = changed.map((column) => [column.name, coerceSqlFormValue(rowModal.values[column.name], column) ?? null]);
     const assignments = entries.map(([key]) => `${quoteIdent(key)} = ?`).join(', ');
-    const params = [...entries.map(([, value]) => value), rowModal.rowid];
-    const updateSql = `UPDATE ${quoteIdent(rowModal.table)} SET ${assignments} WHERE rowid = ?;`;
-    await executeSql(updateSql, pretty(params));
+    const params = [...entries.map(([, value]) => value), ...rowModal.target.params];
+    const updateSql = `UPDATE ${quoteIdent(rowModal.table)} SET ${assignments} WHERE ${rowModal.target.where};`;
+    const result = await executeSql(updateSql, pretty(params));
+    if (!result) return 'The changes could not be saved. Check the values and table constraints.';
+    if (result.data?.rows_affected === 0) return 'This row no longer exists. Close the editor and reload the table.';
+    setRowModal(null);
+    await browseTable(rowModal.table);
+  }
+
+  async function deleteRow() {
+    if (!rowModal) return;
+    const statement = `DELETE FROM ${quoteIdent(rowModal.table)} WHERE ${rowModal.target.where};`;
+    const result = await executeSql(statement, pretty(rowModal.target.params));
+    if (!result) return 'The row could not be deleted. Check whether other rows reference it.';
+    if (result.data?.rows_affected === 0) return 'This row no longer exists. Close the editor and reload the table.';
     setRowModal(null);
     await browseTable(rowModal.table);
   }
@@ -5099,64 +3740,48 @@ function SQLiteDbPanel({ db, gateway, runStatusCall, showToast }) {
     const entries = columns
       .map((column) => [column.name, coerceSqlFormValue(insertModal.values[column.name], column)])
       .filter(([, value]) => value !== undefined);
-    if (!entries.length) return showToast('Add at least one value to insert', true);
+    if (!entries.length) return 'Add at least one value to insert.';
     const insertSql = `INSERT INTO ${quoteIdent(insertModal.table)} (${entries.map(([key]) => quoteIdent(key)).join(', ')}) VALUES (${entries.map(() => '?').join(', ')});`;
-    await executeSql(insertSql, pretty(entries.map(([, value]) => value)));
+    const result = await executeSql(insertSql, pretty(entries.map(([, value]) => value)));
+    if (!result) return 'The row could not be inserted. Check the values and table constraints, then try again.';
     const table = insertModal.table;
     setInsertModal(null);
     await browseTable(table);
   }
 
-  async function copyDump() {
+  async function copyResultRows() {
     await navigator.clipboard.writeText(pretty(rows));
     showToast('Table rows copied');
   }
 
-  function applyQueryWizard() {
-    const statement = buildSelectSql({ ...queryWizard, table: queryWizard.table || activeTable });
-    if (!statement) return showToast('Choose a table first', true);
-    setSql(statement);
-    setParamsText('[]');
+  function updateQueryWizard(patch) {
+    const next = { ...queryWizard, ...patch };
+    setQueryWizard(next);
+    const statement = buildSelectSql({ ...next, table: next.table || activeTable || tables[0]?.name });
+    if (statement) setSql(statement);
   }
 
-  async function openEditRow(row) {
-    if (!activeTable || row?.__rowid === undefined) return;
-    await runStatusCall(async () => {
-      const schema = await loadTableSchema(activeTable);
-      const values = {};
-      for (const column of schema) {
-        if (column.name in row) values[column.name] = stringifySqlFormValue(row[column.name], column);
-      }
-      setRowModal({ table: activeTable, rowid: row.__rowid, schema, values });
-      return { ok: true };
-    });
+  function openEditRow(row) {
+    const target = sqlRowTarget(activeTableResult, row);
+    if (!target) return;
+    const { table, schema } = activeTableResult;
+    const values = Object.fromEntries(schema.map((column) => [column.name, stringifySqlFormValue(row[column.name], column)]));
+    setRowModal({ table, schema, target, values, originalValues: values });
   }
 
   return (
     <section className="space-y-4">
-      <DataBrowserTabs
+      <DataBrowserFrame
         label="SQLiteDB"
-        tabs={[
-          { id: 'data', label: 'Data' },
-          { id: 'query', label: 'Query' },
-          { id: 'structure', label: 'Structure' }
-        ]}
-        active={sqlMode}
-        onChange={(nextMode) => {
-          setSqlMode(nextMode);
-          if (nextMode === 'structure' && activeTable) void structureTable(activeTable);
-        }}
+        showItemCount={false}
         actions={(
           <>
-            <button onClick={refreshTables} className="btn-secondary">Refresh Tables</button>
-            {activeTable ? <button onClick={() => openInsertRow(activeTable)} className="btn-secondary">Insert Row</button> : null}
-            <button onClick={() => setCreateOpen(true)} className="btn-primary">Create Table</button>
+            <button type="button" onClick={() => setCreateOpen(true)} className="btn-primary">Create Table</button>
+            <button type="button" onClick={() => refreshTables()} className="btn-secondary inline-flex h-7 w-7 items-center justify-center p-0" aria-label="Refresh Tables" title="Refresh Tables">
+              <KokoaIcon name="refresh" />
+            </button>
           </>
         )}
-      />
-
-      <DataBrowserFrame
-        label="Tables"
         items={[
           { id: '__all', label: 'All Tables', count: tables.length, icon: '▦' },
           ...tables.map((table) => {
@@ -5169,62 +3794,64 @@ function SQLiteDbPanel({ db, gateway, runStatusCall, showToast }) {
         searchPlaceholder="Filter tables..."
         emptyMessage="No user tables found."
       >
-        <div className="data-browser-stack min-w-0">
-          {sqlMode === 'query' ? (
-            <section className="panel">
-              <div className="panel-header-row">
-                <div><h3 className="text-sm font-semibold text-slate-950">SQL Query</h3><p className="text-xs text-slate-500">Execute SELECT, DDL, and DML through sql_execute.</p></div>
-                <div className="flex flex-wrap gap-2"><button onClick={copyDump} disabled={!rows.length} className="btn-secondary">Copy Rows</button><button onClick={() => executeSql()} className="btn-primary">Run SQL</button></div>
+        <section aria-label={activeTable ? `${activeTable} table workspace` : 'SQL workspace'} className="data-browser-stack min-w-0">
+          <div className="shrink-0">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-panel-line bg-slate-50 px-4 py-2">
+              <h4 className="min-w-0 break-all font-mono text-xs font-bold text-slate-900">{activeTable || 'All Tables'}</h4>
+              <div className="flex flex-wrap gap-2">
+                {activeTable ? <button type="button" onClick={() => openInsertRow(activeTable)} className="btn-secondary">Insert Row</button> : null}
+                <button ref={queryButtonRef} type="button" onClick={toggleQuery} aria-expanded={queryOpen} aria-controls={queryOpen ? sqlQueryId : undefined} className={queryOpen ? 'btn-primary' : 'btn-secondary'}>Query</button>
+                {activeTable ? (
+                  <>
+                    <button type="button" onClick={() => dumpTable(activeTable)} className="btn-secondary">Dump Table</button>
+                    <button type="button" onClick={toggleStructure} aria-expanded={structureOpen} aria-controls={structureId} className={structureOpen ? 'btn-primary' : 'btn-secondary'}>Structure</button>
+                    <TableDangerActions onDeleteAll={() => deleteAllRows(activeTable)} />
+                  </>
+                ) : null}
               </div>
-              <CollapsiblePanel title="Query Builder" description="Build a SELECT statement from the active table." open={queryWizardOpen} onToggle={() => setQueryWizardOpen((value) => !value)}>
-                <SqlQueryWizard
-                  value={queryWizard}
-                  tables={tables}
-                  activeTable={activeTable}
-                  onChange={(patch) => setQueryWizard((prev) => ({ ...prev, ...patch }))}
-                  onApply={applyQueryWizard}
-                  onRun={() => {
-                    const statement = buildSelectSql({ ...queryWizard, table: queryWizard.table || activeTable });
-                    if (!statement) return showToast('Choose a table first', true);
-                    void executeSql(statement, '[]');
-                  }}
-                />
-              </CollapsiblePanel>
-              <CollapsiblePanel title="Request" description="Raw SQL and positional params sent to sql_execute." open={sqlRequestOpen} onToggle={() => setSqlRequestOpen((value) => !value)}>
-                <div className="grid gap-4 p-4 lg:grid-cols-[1fr_260px]">
-                  <div><div className="field-label">SQL</div><textarea value={sql} onChange={(event) => setSql(event.target.value)} className="code-editor h-52" /></div>
-                  <div><div className="field-label">Params JSON Array</div><JsonEditor value={paramsText} onChange={setParamsText} minHeight="208px" /></div>
-                </div>
-              </CollapsiblePanel>
-            </section>
-          ) : null}
-
-          {sqlMode === 'data' ? (
-            <>
-              {activeTable ? (
-                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 bg-slate-50 px-4 py-2">
-                  <div className="font-mono text-xs font-bold text-slate-900">{activeTable}</div>
-                  <div className="flex gap-2">
-                    <button onClick={() => dumpTable(activeTable)} className="btn-secondary">Dump Table</button>
-                    <TableDangerActions onDeleteAll={() => deleteAllRows(activeTable)} onDrop={() => dropTable(activeTable)} />
+            </div>
+            <div id={structureId} hidden={!structureOpen} className="p-3">
+              {structureOpen && (structure.result ? (
+                <ResponsePanel title={`${activeTable} Structure`} data={structure.result.data} durationMs={structure.result.durationMs} />
+              ) : (
+                <p role="status" className="text-sm text-muted">{structure.loaded ? 'Could not load the table structure.' : 'Loading table structure...'}</p>
+              ))}
+            </div>
+            {queryOpen ? (
+              <section id={sqlQueryId} aria-label="SQL Query" className="sqlite-query-panel">
+                <div className="sqlite-query-request">
+                  <h4 className="text-sm font-semibold text-slate-950">SQL Query</h4>
+                  <SqlQueryWizard
+                    value={queryWizard}
+                    tables={tables}
+                    activeTable={activeTable}
+                    onChange={updateQueryWizard}
+                  />
+                  <div className="sqlite-query-editors">
+                    <label className="min-w-0">
+                      <span className="field-label">SQL</span>
+                      <textarea value={sql} onChange={(event) => setSql(event.target.value)} spellCheck={false} className="sqlite-query-textarea" />
+                    </label>
+                    <label className="min-w-0">
+                      <span className="field-label">Params (JSON Array)</span>
+                      <JsonEditor value={paramsText} onChange={setParamsText} minHeight="0" className="sqlite-query-textarea sqlite-query-params" />
+                    </label>
+                  </div>
+                  <div className="flex justify-end gap-2">
+                    <button type="button" onClick={() => { toggleQuery(); queryButtonRef.current?.focus(); }} className="btn-secondary">Close</button>
+                    <button type="button" onClick={() => executeSql()} className="btn-primary">Run SQL</button>
                   </div>
                 </div>
-              ) : null}
-              <SqlRowsPanel rows={rows} response={response} durationMs={durationMs} activeTable={activeTable} onEdit={openEditRow} />
-            </>
-          ) : null}
-
-          {sqlMode === 'structure' ? (
-            activeTable
-              ? <ResponsePanel title={`${activeTable} Structure`} data={response} durationMs={durationMs} />
-              : <EmptyCards message="Select a table to inspect its schema." />
-          ) : null}
-        </div>
+              </section>
+            ) : null}
+          </div>
+          <SqlRowsPanel rows={rows} response={response} durationMs={durationMs} tableResult={activeTableResult} onEdit={openEditRow} onCopyRows={copyResultRows} />
+        </section>
       </DataBrowserFrame>
 
       {createOpen ? <CreateSqlTableModal onClose={() => setCreateOpen(false)} onSubmit={createTable} /> : null}
       {insertModal ? (
-        <SqlInsertModal
+        <SqlRowDialog
           modal={insertModal}
           onChange={(name, value) => setInsertModal((prev) => ({ ...prev, values: { ...prev.values, [name]: value } }))}
           onClose={() => setInsertModal(null)}
@@ -5232,50 +3859,86 @@ function SQLiteDbPanel({ db, gateway, runStatusCall, showToast }) {
         />
       ) : null}
       {rowModal ? (
-        <SqlRowModal
+        <SqlRowDialog
           modal={rowModal}
           onChange={(name, value) => setRowModal((prev) => ({ ...prev, values: { ...prev.values, [name]: value } }))}
           onClose={() => setRowModal(null)}
           onSubmit={saveRowEdit}
+          onDelete={deleteRow}
         />
       ) : null}
     </section>
   );
 }
 
-function SqlRowsPanel({ rows, response, durationMs, activeTable, onEdit }) {
+function sqlTableResultSource(table, schema) {
+  const primaryKeys = schema.filter((column) => column.isPrimaryKey).sort((a, b) => a.pk - b.pk);
+  const names = new Set(schema.map((column) => column.name.toLowerCase()));
+  const rowIdColumn = primaryKeys.length ? null : ['_rowid_', 'rowid', 'oid'].find((name) => !names.has(name));
+  let rowIdAlias = rowIdColumn ? '__rowid' : null;
+  while (rowIdAlias && names.has(rowIdAlias)) rowIdAlias += '_';
+  return { table, schema, primaryKeys, rowIdColumn, rowIdAlias };
+}
+
+function sqlRowTarget(source, row) {
+  if (!source) return null;
+  if (source.primaryKeys.length) {
+    const params = source.primaryKeys.map((column) => row[column.name]);
+    if (source.primaryKeys.some((column, index) => column.kind === 'blob' || params[index] == null
+      || (typeof params[index] === 'number' && Number.isInteger(params[index]) && !Number.isSafeInteger(params[index])))) return null;
+    return { where: source.primaryKeys.map((column) => `${quoteIdent(column.name)} = ?`).join(' AND '), params };
+  }
+  const rowId = row[source.rowIdAlias];
+  return source.rowIdColumn && Number.isSafeInteger(rowId)
+    ? { where: `${quoteIdent(source.rowIdColumn)} = ?`, params: [rowId], rowId }
+    : null;
+}
+
+function SqlRowsPanel({ rows, response, durationMs, tableResult, onEdit, onCopyRows }) {
   const { rows: flattened, keys } = rowColumns(rows.map((row) => flattenRow(row)));
+  const columns = keys.filter((key) => key !== tableResult?.rowIdAlias);
+  const targets = rows.map((row) => sqlRowTarget(tableResult, row));
+  const editable = targets.some(Boolean);
+  const hasRowSet = Array.isArray(response?.data?.items);
   return (
-    <section className="panel data-browser-table-panel">
+    <section className="data-browser-table-panel min-h-56 border-t border-panel-line">
       <div className="panel-header-row">
         <div>
           <h3 className="text-sm font-semibold text-slate-950">Results</h3>
           <p className="text-xs text-slate-500">
-            {rows.length ? `${rows.length} row${rows.length === 1 ? '' : 's'}` : 'No row set returned'}
+            {hasRowSet || rows.length ? `${rows.length} row${rows.length === 1 ? '' : 's'}` : 'No row set returned'}
             {durationMs !== null && durationMs !== undefined ? <span className="ml-2 font-mono text-primary">Completed in {formatDuration(durationMs)}</span> : null}
           </p>
         </div>
+        <button type="button" onClick={onCopyRows} disabled={!rows.length} className="btn-secondary shrink-0">Copy Rows</button>
       </div>
       <div className="data-browser-table-scroll p-4">
         {rows.length ? (
-          <table className="data-grid min-w-[820px]">
+          <table className="data-grid">
             <thead>
               <tr>
-                {keys.map((key) => <th key={key} className="data-grid-head">{key}</th>)}
-                <th className="data-grid-head sticky right-0 text-right">Actions</th>
+                {columns.map((key) => <th key={key} className="data-grid-head">{key}</th>)}
+                {editable ? <th className="data-grid-head sticky right-0 text-right">Action</th> : null}
               </tr>
             </thead>
             <tbody>
               {flattened.map((row, index) => (
                 <tr key={index} className="odd:bg-white even:bg-slate-50">
-                  {keys.map((key) => <td key={key} className="data-grid-cell">{formatCell(row[key])}</td>)}
-                  <td className="sticky right-0 border-b border-l border-slate-200 bg-inherit px-3 py-2 text-right">
-                    <button onClick={() => onEdit(rows[index])} disabled={!activeTable || rows[index]?.__rowid === undefined} className="btn-label">Edit</button>
-                  </td>
+                  {columns.map((key) => {
+                    const value = formatCell(row[key]);
+                    return <td key={key} className="data-grid-cell"><span title={value} className="block max-w-64 truncate">{value}</span></td>;
+                  })}
+                  {editable ? (
+                    <td className="sticky right-0 border-b border-l border-panel-line bg-inherit px-3 py-2 text-right">
+                      <button type="button" onClick={() => onEdit(rows[index])} disabled={!targets[index]} className="btn-label">Edit</button>
+                    </td>
+                  ) : null}
                 </tr>
               ))}
             </tbody>
           </table>
+        ) : hasRowSet ? (
+          <p className="px-3 py-6 text-center text-sm text-muted">No rows to display.</p>
         ) : (
           <ResponsePanel title="SQL Response" data={response} durationMs={durationMs} />
         )}
@@ -5284,7 +3947,7 @@ function SqlRowsPanel({ rows, response, durationMs, activeTable, onEdit }) {
   );
 }
 
-function TableDangerActions({ onDeleteAll, onDrop }) {
+function TableDangerActions({ onDeleteAll }) {
   const [open, setOpen] = useState(false);
   const menuId = useMemo(() => `table-danger-${Math.random().toString(16).slice(2)}`, []);
   const buttonRef = useRef(null);
@@ -5335,10 +3998,9 @@ function TableDangerActions({ onDeleteAll, onDrop }) {
         !
       </button>
       {open ? (
-        <div id={menuId} role="menu" className="absolute left-0 top-full z-20 mt-1 min-w-48 rounded-md border border-rose-300 bg-white p-2">
+        <div id={menuId} role="menu" className="absolute right-0 top-full z-20 mt-1 min-w-48 rounded-md border border-rose-300 bg-white p-2">
           <div className="px-2 pb-1 text-[10px] font-semibold uppercase tracking-wide text-rose-500">Danger Actions</div>
           <button ref={firstItemRef} type="button" role="menuitem" onClick={() => run(onDeleteAll)} className="btn-danger block w-full text-left">Delete All Rows</button>
-          <button type="button" role="menuitem" onClick={() => run(onDrop)} className="btn-danger mt-1 block w-full text-left">Drop Table</button>
         </div>
       ) : null}
     </span>
@@ -5367,23 +4029,13 @@ function CollapsiblePanel({ title, description, open, onToggle, children }) {
   );
 }
 
-function SqlQueryWizard({ value, tables, activeTable, onChange, onApply, onRun }) {
+function SqlQueryWizard({ value, tables, activeTable, onChange }) {
   const tableNames = tables.map((item) => item.name || String(item)).filter(Boolean);
   const selectedTable = value.table || activeTable || tableNames[0] || '';
   return (
-    <div className="bg-slate-50/70 p-4">
-      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <h4 className="text-sm font-semibold text-slate-950">Query Wizard</h4>
-          <p className="text-xs text-slate-500">Build a simple SELECT, then refine it in raw SQL if needed.</p>
-        </div>
-        <div className="flex flex-wrap gap-2">
-          <button onClick={onApply} className="btn-secondary">Apply To SQL</button>
-          <button onClick={onRun} className="btn-primary">Run Query</button>
-        </div>
-      </div>
-      <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-5">
-        <label className="block">
+    <section className="sqlite-query-builder" aria-label="Query Builder">
+      <div className="sqlite-query-fields">
+        <label className="block min-w-0">
           <span className="field-label">Table</span>
           <select value={selectedTable} onChange={(event) => onChange({ table: event.target.value })} className="field-input">
             <option value="">Choose table</option>
@@ -5395,7 +4047,7 @@ function SqlQueryWizard({ value, tables, activeTable, onChange, onApply, onRun }
         <Field label="Order By" value={value.orderBy} onChange={(orderBy) => onChange({ orderBy })} placeholder="created_at DESC" />
         <Field label="Limit" value={value.limit} onChange={(limit) => onChange({ limit })} placeholder="100" />
       </div>
-    </div>
+    </section>
   );
 }
 
@@ -5403,19 +4055,19 @@ function CreateSqlTableModal({ onClose, onSubmit }) {
   const [mode, setMode] = useState('wizard');
   const [tableName, setTableName] = useState('example_table');
   const [columns, setColumns] = useState([
-    { name: 'name', type: 'TEXT', primaryKey: false, notNull: true, unique: false, defaultValue: '' },
-    { name: 'created_at', type: 'DATETIME', primaryKey: false, notNull: false, unique: false, defaultValue: '' },
-    { name: 'metadata', type: 'JSON', primaryKey: false, notNull: false, unique: false, defaultValue: '' }
+    { name: 'name', type: 'TEXT', notNull: true, unique: false, defaultValue: '' },
+    { name: 'created_at', type: 'DATETIME', notNull: false, unique: false, defaultValue: '' },
+    { name: 'metadata', type: 'JSON', notNull: false, unique: false, defaultValue: '' }
   ]);
   const wizardSql = buildCreateTableSql(tableName, columns);
-  const [text, setText] = useState('CREATE TABLE example_table (\n  id INTEGER PRIMARY KEY,\n  name TEXT NOT NULL,\n  created_at TEXT\n);');
+  const [text, setText] = useState(null);
 
   function updateColumn(index, patch) {
     setColumns((prev) => prev.map((column, idx) => idx === index ? { ...column, ...patch } : column));
   }
 
   function addColumn() {
-    setColumns((prev) => [...prev, { name: '', type: 'TEXT', primaryKey: false, notNull: false, unique: false, defaultValue: '' }]);
+    setColumns((prev) => [...prev, { name: '', type: 'TEXT', notNull: false, unique: false, defaultValue: '' }]);
   }
 
   function removeColumn(index) {
@@ -5423,224 +4075,165 @@ function CreateSqlTableModal({ onClose, onSubmit }) {
   }
 
   function runCreate() {
-    onSubmit(mode === 'wizard' ? wizardSql : text);
+    if (mode === 'raw') return onSubmit(text ?? wizardSql);
+    const names = ['id', ...columns.map((column) => column.name.trim().toLowerCase())];
+    if (names.includes('')) return 'Give each column a name, or remove it.';
+    if (new Set(names).size !== names.length) return 'Column names must be unique. The id column is already included.';
+    return onSubmit(wizardSql);
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 p-4">
-      <div className="max-h-[92vh] w-full max-w-5xl overflow-hidden rounded-md border border-slate-300 bg-white shadow-2xl">
-        <div className="panel-header-row">
-          <div>
-            <h3 className="text-lg font-semibold text-slate-950">Create Table</h3>
-            <p className="text-sm text-slate-600">Use the wizard for common tables or switch to raw SQL.</p>
-          </div>
-          <div className="flex items-center gap-2">
-            <button onClick={() => setMode('wizard')} className={`btn-tab ${mode === 'wizard' ? 'btn-tab-active' : 'btn-tab-idle'}`}>Wizard</button>
-            <button onClick={() => setMode('raw')} className={`btn-tab ${mode === 'raw' ? 'btn-tab-active' : 'btn-tab-idle'}`}>Raw SQL</button>
-            <button type="button" onClick={onClose} className="modal-close" aria-label="Close Create Table" title="Close"><span aria-hidden="true">&times;</span></button>
-          </div>
+    <WorkspaceDialog title="Create Table" subtitle="Define columns or write a CREATE TABLE statement." submitLabel="Create Table" busyLabel="Creating..." onClose={onClose} onSubmit={runCreate} wide>
+        <div className="flex flex-wrap gap-2" aria-label="Table creation mode">
+          <button type="button" aria-pressed={mode === 'wizard'} onClick={() => setMode('wizard')} className={`btn-tab ${mode === 'wizard' ? 'btn-tab-active' : 'btn-tab-idle'}`}>Wizard</button>
+          <button type="button" aria-pressed={mode === 'raw'} onClick={() => setMode('raw')} className={`btn-tab ${mode === 'raw' ? 'btn-tab-active' : 'btn-tab-idle'}`}>Raw SQL</button>
         </div>
-        <div className="max-h-[calc(92vh-150px)] overflow-auto p-5">
           {mode === 'wizard' ? (
             <div className="space-y-4">
               <Field label="Table Name" value={tableName} onChange={setTableName} placeholder="customers" />
-              <div className="rounded-md border border-slate-200">
-                <div className="flex items-center justify-between border-b border-slate-200 px-3 py-2">
+              <div className="rounded-md border border-panel-line">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-panel-line px-3 py-2">
                   <div>
                     <h4 className="text-sm font-semibold text-slate-950">Columns</h4>
                     <p className="text-xs text-slate-500">Add fields, choose SQLite types, and mark constraints.</p>
                   </div>
-                  <button onClick={addColumn} className="btn-secondary">Add Column</button>
+                  <button type="button" onClick={addColumn} className="btn-secondary">Add Column</button>
                 </div>
                 <div className="space-y-2 p-3">
-                  <div className="grid gap-2 rounded-lg border border-primary/20 bg-primary/5 p-2 lg:grid-cols-[1.2fr_150px_repeat(3,88px)_1fr_44px]">
-                    <input value="id" disabled className="mini-input field-input-disabled font-mono" />
-                    <input value="TEXT" disabled className="mini-input field-input-disabled font-mono" />
-                    <CheckPill label="PK" checked onChange={() => {}} locked />
-                    <CheckPill label="Unique" checked onChange={() => {}} locked />
-                    <CheckPill label="Indexed" checked onChange={() => {}} locked />
-                    <input value="auto uuid-ish/random id" disabled className="mini-input field-input-disabled" />
-                    <span />
+                  <div className="sqlite-row-keys">
+                    <code className="text-xs font-semibold text-slate-900">id</code>
+                    <SqlTypeBadge column={{ type: 'TEXT' }} />
+                    <span className="text-xs text-muted">Generated primary key</span>
                   </div>
                   {columns.map((column, index) => (
-                    <div key={index} className="grid gap-2 rounded-lg border border-slate-200 bg-slate-50 p-2 lg:grid-cols-[1.2fr_150px_repeat(3,88px)_1fr_44px]">
-                      <input value={column.name} onChange={(event) => updateColumn(index, { name: event.target.value })} placeholder="column_name" className="mini-input" />
-                      <select value={column.type} onChange={(event) => updateColumn(index, { type: event.target.value })} className="mini-select">
+                    <div key={index} className="sqlite-create-column">
+                      <label className="min-w-0"><span className="field-label">Name</span><input aria-label={`Column ${index + 1} Name`} value={column.name} onChange={(event) => updateColumn(index, { name: event.target.value })} placeholder="column_name" className="mini-input" /></label>
+                      <label className="min-w-0"><span className="field-label">Type</span><select value={column.type} onChange={(event) => updateColumn(index, { type: event.target.value })} className="mini-select">
                         {sqliteColumnTypes.map((type) => <option key={type} value={type}>{type}</option>)}
-                      </select>
-                      <CheckPill label="PK" checked={column.primaryKey} onChange={(primaryKey) => updateColumn(index, { primaryKey })} />
-                      <CheckPill label="Not Null" checked={column.notNull} onChange={(notNull) => updateColumn(index, { notNull })} />
-                      <CheckPill label="Unique" checked={column.unique} onChange={(unique) => updateColumn(index, { unique })} />
-                      <input value={column.defaultValue} onChange={(event) => updateColumn(index, { defaultValue: event.target.value })} placeholder="DEFAULT value" className="mini-input" />
-                      <button onClick={() => removeColumn(index)} disabled={columns.length <= 1} className="btn-label">X</button>
+                      </select></label>
+                      <label className="min-w-0"><span className="field-label">Default</span><input value={column.defaultValue} onChange={(event) => updateColumn(index, { defaultValue: event.target.value })} placeholder="SQL expression" className="mini-input" /></label>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <CheckPill label="Not Null" checked={column.notNull} onChange={(notNull) => updateColumn(index, { notNull })} />
+                        <CheckPill label="Unique" checked={column.unique} onChange={(unique) => updateColumn(index, { unique })} />
+                        <button type="button" onClick={() => removeColumn(index)} disabled={columns.length <= 1} className="btn-label" aria-label={`Remove column ${index + 1}`} title="Remove Column">&times;</button>
+                      </div>
                     </div>
                   ))}
                 </div>
               </div>
               <div>
                 <div className="field-label">Generated SQL</div>
-                <pre className="rounded-lg border border-slate-200 bg-slate-950 p-4 font-mono text-xs leading-6 text-slate-100">{wizardSql || '-- Add a table name and at least one column'}</pre>
+                <pre className="sqlite-create-preview">{wizardSql || '-- Enter a table name'}</pre>
               </div>
             </div>
           ) : (
-            <textarea value={text} onChange={(event) => setText(event.target.value)} className="code-editor h-72" />
+            <label className="block"><span className="field-label">SQL</span><textarea value={text ?? wizardSql} onChange={(event) => setText(event.target.value)} className="sqlite-query-textarea h-64" spellCheck={false} /></label>
           )}
-        </div>
-        <div className="flex justify-end gap-2 border-t border-slate-200 px-5 py-4">
-          <button onClick={onClose} className="btn-secondary">Cancel</button>
-          <button onClick={runCreate} className="btn-primary">Run Create</button>
-        </div>
-      </div>
-    </div>
+    </WorkspaceDialog>
   );
 }
 
-function CheckPill({ label, checked, onChange, locked = false }) {
+function CheckPill({ label, checked, onChange }) {
   return (
-    <label className={`flex items-center justify-center rounded-md border px-2 py-1.5 text-[11px] font-semibold ${locked ? 'cursor-not-allowed opacity-80' : 'cursor-pointer'} ${checked ? 'border-primary-action bg-primary-action text-white' : 'border-slate-300 bg-white text-slate-600'}`}>
-      <input type="checkbox" checked={checked} disabled={locked} onChange={(event) => onChange(event.target.checked)} className="sr-only" />
+    <label className={`flex cursor-pointer items-center justify-center rounded border px-2 py-1.5 text-[11px] font-semibold focus-within:ring-2 focus-within:ring-primary/30 ${checked ? 'border-primary bg-primary text-white' : 'border-panel-line bg-white text-slate-600'}`}>
+      <input type="checkbox" checked={checked} onChange={(event) => onChange(event.target.checked)} className="sr-only" />
       {label}
     </label>
   );
 }
 
-function SqlRowModal({ modal, onChange, onClose, onSubmit }) {
-  const editableColumns = modal.schema.filter((column) => !column.isPrimaryKey);
-  const primaryKeys = modal.schema.filter((column) => column.isPrimaryKey);
-  return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 p-4">
-      <div className="w-full max-w-3xl rounded-md border border-slate-300 bg-white shadow-2xl">
-        <div className="panel-header-row">
-          <div>
-            <h3 className="text-lg font-semibold text-slate-950">Edit Row</h3>
-            <p className="font-mono text-xs text-slate-500">{modal.table} · rowid {String(modal.rowid)}</p>
-          </div>
-          <button type="button" onClick={onClose} className="modal-close" aria-label="Close Edit Row" title="Close"><span aria-hidden="true">&times;</span></button>
-        </div>
-        <div className="max-h-[calc(92vh-150px)] overflow-auto p-5">
-          {primaryKeys.length ? (
-            <div className="mb-4 rounded-md border border-primary/20 bg-primary/5 p-3">
-              <div className="mb-2 text-xs font-semibold uppercase tracking-wide text-primary">Primary / Protected</div>
-              <div className="grid gap-2 md:grid-cols-2">
-                {primaryKeys.map((column) => (
-                  <div key={column.name} className="flex items-center justify-between gap-3 rounded-lg border border-primary/10 bg-white px-3 py-2">
-                    <div>
-                      <div className="font-mono text-xs font-semibold text-slate-950">{column.name}</div>
-                      <div className="text-[11px] text-slate-500">{String(modal.values[column.name] ?? '')}</div>
-                    </div>
-                    <SqlTypeBadge column={column} />
-                  </div>
-                ))}
-              </div>
-            </div>
-          ) : null}
-          {editableColumns.length ? (
-            <div className="grid gap-3 md:grid-cols-2">
-              {editableColumns.map((column) => (
-                <SqlInsertField
-                  key={column.name}
-                  column={column}
-                  value={modal.values[column.name] ?? ''}
-                  onChange={(value) => onChange(column.name, value)}
-                />
-              ))}
-            </div>
-          ) : <EmptyCards message="This row has no editable columns." />}
-        </div>
-        <div className="flex justify-end gap-2 border-t border-slate-200 px-5 py-4">
-          <button onClick={onClose} className="btn-secondary">Cancel</button>
-          <button onClick={onSubmit} disabled={!editableColumns.length} className="btn-primary">Save Row</button>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-function SqlInsertModal({ modal, onChange, onClose, onSubmit }) {
+function SqlRowDialog({ modal, onChange, onClose, onSubmit, onDelete }) {
   const primaryKeys = modal.schema.filter((column) => column.isPrimaryKey);
   const columns = modal.schema.filter((column) => !column.isPrimaryKey);
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 p-4">
-      <div className="max-h-[92vh] w-full max-w-4xl overflow-hidden rounded-md border border-slate-300 bg-white shadow-2xl">
-        <div className="panel-header-row">
-          <div>
-            <h3 className="text-lg font-semibold text-slate-950">Insert Row</h3>
-            <p className="font-mono text-xs text-slate-500">{modal.table} · {modal.schema.length} column{modal.schema.length === 1 ? '' : 's'}</p>
-          </div>
-          <button type="button" onClick={onClose} className="modal-close" aria-label="Close Insert Row" title="Close"><span aria-hidden="true">&times;</span></button>
-        </div>
-        <div className="max-h-[calc(92vh-150px)] overflow-auto p-5">
+    <WorkspaceDialog
+      title={onDelete ? 'Edit Row' : 'Insert Row'}
+      subtitle={<><span>Table</span><code className="min-w-0 break-all font-semibold text-primary-deep">{modal.table}</code>
+        {modal.target?.rowId != null ? <span>· Row ID <code>{modal.target.rowId}</code></span> : null}</>}
+      submitLabel={onDelete ? 'Save Row' : 'Insert Row'}
+      busyLabel={onDelete ? 'Saving...' : 'Inserting...'}
+      onClose={onClose}
+      onSubmit={onSubmit}
+      onDelete={onDelete}
+      canSubmit={columns.length > 0}
+    >
           {primaryKeys.length ? (
-            <div className="mb-4 rounded-md border border-primary/20 bg-primary/5 p-3">
-              <div className="mb-2 text-xs font-semibold uppercase tracking-wide text-primary">Generated / Protected</div>
-              <div className="grid gap-2 md:grid-cols-2">
+            <section className="sqlite-row-keys" aria-label="Primary keys">
+              <h4 className="text-xs font-semibold text-primary-deep">Primary Key{primaryKeys.length === 1 ? '' : 's'}</h4>
+              <dl className="grid min-w-0 gap-2">
                 {primaryKeys.map((column) => (
-                  <div key={column.name} className="flex items-center justify-between gap-3 rounded-lg border border-primary/10 bg-white px-3 py-2">
-                    <div>
-                      <div className="font-mono text-xs font-semibold text-slate-950">{column.name}</div>
-                      <div className="text-[11px] text-slate-500">{column.defaultValue ? `Default ${column.defaultValue}` : 'Primary key generated by SQLite'}</div>
-                    </div>
-                    <SqlTypeBadge column={column} />
+                  <div key={column.name} className="flex min-w-0 flex-wrap items-start gap-x-2 gap-y-1">
+                    <dt className="flex min-w-0 flex-wrap items-center gap-2">
+                      <code className="break-all text-xs font-semibold text-slate-950">{column.name}</code>
+                      <SqlTypeBadge column={column} />
+                    </dt>
+                    <dd className="min-w-0 break-all text-xs leading-5 text-muted">
+                      {onDelete ? <code>{modal.values[column.name]}</code>
+                        : column.defaultValue ? <>Default: <code>{column.defaultValue}</code></> : 'Not editable in this form'}
+                    </dd>
                   </div>
                 ))}
-              </div>
-            </div>
+              </dl>
+            </section>
           ) : null}
-          {columns.length ? (
-            <div className="grid gap-3 md:grid-cols-2">
-              {columns.map((column) => (
-                <SqlInsertField
-                  key={column.name}
-                  column={column}
-                  value={modal.values[column.name] ?? ''}
-                  onChange={(value) => onChange(column.name, value)}
-                />
-              ))}
-            </div>
-          ) : <EmptyCards message="This table has no editable columns besides id." />}
-        </div>
-        <div className="flex justify-end gap-2 border-t border-slate-200 px-5 py-4">
-          <button onClick={onClose} className="btn-secondary">Cancel</button>
-          <button onClick={onSubmit} disabled={!columns.length} className="btn-primary">Insert Row</button>
-        </div>
-      </div>
-    </div>
+          <section className="min-w-0">
+            <h4 className="mb-3 text-sm font-semibold text-slate-950">
+              Column Values
+              {columns.some((column) => column.required && !column.defaultValue) ? (
+                <span className="ml-2 text-xs font-normal text-muted">* Required</span>
+              ) : null}
+            </h4>
+            {columns.length ? (
+              <div className="sqlite-row-fields">
+                {columns.map((column) => (
+                  <SqlRowField
+                    key={column.name}
+                    column={column}
+                    value={modal.values[column.name] ?? ''}
+                    onChange={(value) => onChange(column.name, value)}
+                  />
+                ))}
+              </div>
+            ) : <EmptyCards message="This table has no editable columns." />}
+            {onDelete && columns.some((column) => !column.required) ? <p className="mt-2 text-xs text-muted">Clearing an optional value saves NULL.</p> : null}
+          </section>
+    </WorkspaceDialog>
   );
 }
 
-function SqlInsertField({ column, value, onChange }) {
-  const type = column.type;
-  const label = `${column.name}${column.required ? ' *' : ''}`;
-  const hint = column.defaultValue ? `Default ${column.defaultValue}` : column.required ? 'Required' : 'Optional';
+function SqlRowField({ column, value, onChange }) {
+  const label = `${column.name}${column.required && !column.defaultValue ? ' *' : ''}`;
+  const hint = column.defaultValue ? `Default: ${column.defaultValue}` : '';
+  const header = <SqlFieldHeader label={label} column={column} hint={hint} />;
   if (column.kind === 'json') {
     return (
-      <label className="mini-card block md:col-span-2">
-        <SqlFieldHeader label={label} column={column} hint={hint} />
-        <JsonEditor value={value} onChange={onChange} minHeight="120px" />
+      <label className="sqlite-row-field col-span-full block">
+        {header}
+        <JsonEditor value={value} onChange={onChange} minHeight="100px" className="sqlite-query-textarea" />
       </label>
     );
   }
   if (column.kind === 'boolean') {
     return (
-      <label className="mini-card flex items-center justify-between gap-3">
-        <SqlFieldHeader label={label} column={column} hint={hint} />
-        <input type="checkbox" checked={value === true || value === 'true' || value === '1'} onChange={(event) => onChange(event.target.checked ? 'true' : 'false')} className="h-4 w-4 rounded border-slate-300 text-primary focus:ring-primary" />
+      <label className="sqlite-row-field flex items-center justify-between gap-3">
+        {header}
+        <input type="checkbox" checked={value === true || value === 'true' || value === '1'} onChange={(event) => onChange(event.target.checked ? 'true' : 'false')} className="h-4 w-4 shrink-0 accent-primary" />
       </label>
     );
   }
   if (column.kind === 'text_long') {
     return (
-      <label className="mini-card block md:col-span-2">
-        <SqlFieldHeader label={label} column={column} hint={hint} />
+      <label className="sqlite-row-field col-span-full block">
+        {header}
         <textarea value={value} onChange={(event) => onChange(event.target.value)} className="field-input min-h-24" />
       </label>
     );
   }
   const inputType = column.kind === 'number' ? 'number' : column.kind === 'datetime' ? 'datetime-local' : column.kind === 'date' ? 'date' : 'text';
   return (
-    <label className="mini-card block">
-      <SqlFieldHeader label={label} column={column} hint={hint} />
-      <input type={inputType} value={value} onChange={(event) => onChange(event.target.value)} placeholder={hint} className="field-input" />
+    <label className="sqlite-row-field block">
+      {header}
+      <input type={inputType} step={inputType === 'number' ? 'any' : undefined} value={value} onChange={(event) => onChange(event.target.value)} className="field-input" />
     </label>
   );
 }
@@ -5648,9 +4241,9 @@ function SqlInsertField({ column, value, onChange }) {
 function SqlFieldHeader({ label, column, hint }) {
   return (
     <div className="mb-2 flex items-start justify-between gap-2">
-      <div>
-        <div className="field-label mb-0">{label}</div>
-        <div className="text-[11px] text-slate-500">{hint}</div>
+      <div className="min-w-0">
+        <div className="field-label mb-0 break-all">{label}</div>
+        {hint ? <div className="break-all text-[11px] text-slate-500">{hint}</div> : null}
       </div>
       <SqlTypeBadge column={column} />
     </div>
@@ -5658,385 +4251,11 @@ function SqlFieldHeader({ label, column, hint }) {
 }
 
 function SqlTypeBadge({ column }) {
-  return <span className="rounded-full border border-slate-200 bg-white px-2 py-0.5 font-mono text-[10px] font-semibold uppercase text-slate-600">{column.type || 'TEXT'}</span>;
-}
-
-function Stat({ label, value }) {
-  return <div className="rounded-lg bg-white p-2"><div className="text-[10px] uppercase tracking-wide text-slate-500">{label}</div><div className="mt-0.5 font-mono text-xs font-semibold text-slate-800">{value}</div></div>;
-}
-
-function MiniMeta({ label, value }) {
-  return <div className="text-xs"><div className="text-[10px] uppercase tracking-wide text-slate-500">{label}</div><div className="mt-0.5 font-mono text-slate-800">{value}</div></div>;
-}
-
-function DbAdminPanel({ db, namespaces, onRefreshNamespaces, onDeleted }) {
-  const { gateway, runStatusCall, showToast } = useAdmin();
-  const [response, setResponse] = useState(null);
-  const [durationMs, setDurationMs] = useState(null);
-  const [backupTag, setBackupTag] = useState('');
-  const [importForm, setImportForm] = useState({ namespace: '', source_path: '', source_hash: '', on_conflict: 'error', ignore_input_id: false, allow_system_timestamps: false });
-  const [importFile, setImportFile] = useState(null);
-  const [uploadProgress, setUploadProgress] = useState(null);
-  const [uploading, setUploading] = useState(false);
-  const [exportForm, setExportForm] = useState({ namespace: '', target_path: '', compress: true, include_system_timestamps: true, include_archive: false });
-  const [downloadForm, setDownloadForm] = useState({ type: 'export', id: '', latest: false });
-  const [deleteConfirmation, setDeleteConfirmation] = useState('');
-
-  async function runDbOperation(operation, payload = {}, successMessage = '', requestPatch = {}) {
-    const startedAt = performance.now();
-    const data = await runStatusCall(() => gateway({ db, operation, ...requestPatch, payload: cleanPayload(payload) }));
-    setDurationMs(performance.now() - startedAt);
-    setResponse(data);
-    if (data && successMessage) showToast(successMessage);
-    return data;
-  }
-
-  function updateImport(patch) {
-    setImportForm((prev) => ({ ...prev, ...patch }));
-  }
-
-  function updateExport(patch) {
-    setExportForm((prev) => ({ ...prev, ...patch }));
-  }
-
-  async function uploadAndImport() {
-    if (!importForm.namespace || !importFile) {
-      showToast('Namespace and a .jsonl or .jsonl.zst file are required', true);
-      return;
-    }
-    if (!importFile.name.endsWith('.jsonl') && !importFile.name.endsWith('.jsonl.zst')) {
-      showToast('Upload file must end with .jsonl or .jsonl.zst', true);
-      return;
-    }
-
-    setUploading(true);
-    setUploadProgress(0);
-    try {
-      const contentType = importFile.type || (importFile.name.endsWith('.zst') ? 'application/zstd' : 'application/x-ndjson');
-      const signed = await runDbOperation('create_import_upload_url', {
-        filename: importFile.name,
-        content_type: contentType,
-        source_hash: importForm.source_hash || undefined,
-        expires_in: 900
-      });
-      const upload = signed?.data;
-      if (!upload?.upload_url || !upload?.source_path) return;
-
-      const uploaded = await runStatusCall(() => uploadPresignedFile({
-        uploadUrl: upload.upload_url,
-        method: upload.method,
-        headers: upload.required_headers,
-        file: importFile,
-        onProgress: setUploadProgress
-      }));
-      if (!uploaded) return;
-
-      updateImport({ source_path: upload.source_path });
-      await runDbOperation(
-        'import_jsonl',
-        importPayload({ ...importForm, source_path: upload.source_path }),
-        'Upload completed and import job created',
-        { namespace: importForm.namespace }
-      );
-    } finally {
-      setUploading(false);
-    }
-  }
-
-  async function downloadArtifact() {
-    const payload = { type: downloadForm.type, expires_in: 300 };
-    if (downloadForm.type === 'export') payload.job_id = downloadForm.id;
-    if (downloadForm.type === 'backup') payload.backup_id = downloadForm.id;
-    if (downloadForm.type === 'snapshot') {
-      if (downloadForm.latest) payload.latest = true;
-      else payload.snapshot_id = downloadForm.id;
-    }
-    if (!downloadForm.latest && !downloadForm.id.trim()) {
-      showToast(`${downloadForm.type === 'export' ? 'Job' : downloadForm.type === 'backup' ? 'Backup' : 'Snapshot'} ID is required`, true);
-      return;
-    }
-    const response = await runDbOperation('create_download_url', payload, 'Download URL created');
-    const artifact = response?.data;
-    if (!artifact?.download_url) return;
-    const link = document.createElement('a');
-    link.href = artifact.download_url;
-    link.download = artifact.filename || '';
-    link.rel = 'noopener noreferrer';
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-  }
-
-  async function deleteDatabase() {
-    if (deleteConfirmation !== db) {
-      showToast('Enter the exact database path to confirm deletion', true);
-      return;
-    }
-    if (!window.confirm(`Archive, back up, and permanently delete ${db}?`)) return;
-    const result = await runDbOperation('delete_db', {}, 'Database archived and deleted');
-    if (result?.status === 'success') onDeleted?.(db);
-  }
-
-  return (
-    <section className="space-y-4">
-      <section className="panel">
-        <div className="panel-header-row">
-          <div>
-            <h3 className="text-sm font-semibold text-slate-950">Database Admin</h3>
-            <p className="text-xs text-slate-500">DB-scoped operations for storage, jobs, backup, JSONL, indexes, and maintenance.</p>
-          </div>
-          <button onClick={onRefreshNamespaces} className="btn-secondary">Refresh Namespaces</button>
-        </div>
-        <div className="grid gap-4 p-4 lg:grid-cols-3">
-          <Stat label="DB" value={db || 'n/a'} />
-          <Stat label="Namespaces" value={String(namespaces.length)} />
-          <Stat label="Selected namespace" value={namespaces.length ? 'available' : 'none loaded'} />
-        </div>
-      </section>
-
-      <div className="grid gap-4 xl:grid-cols-2">
-        <DbAdminGroup title="Storage & Sync" description="S3/local status, snapshots, verification, and WAL management.">
-          <DbAdminAction title="Sync DB" description="Force snapshot/manifest sync for this DB." onRun={() => runDbOperation('sync_db', {}, 'Sync requested')} />
-          <DbAdminAction title="Create Snapshot" description="Create a versioned snapshot." onRun={() => runDbOperation('create_snapshot', {}, 'Snapshot requested')} />
-          <DbAdminAction title="List Snapshots" description="Show available DB snapshots." onRun={() => runDbOperation('list_snapshots')} />
-          <DbAdminAction title="Restore Snapshot" description="Restore latest snapshot unless snapshot_id is provided via Query." danger onRun={() => runDbOperation('restore_snapshot', {}, 'Restore requested')} />
-          <DbAdminAction title="Sync Status" description="Inspect manifest/snapshot status." onRun={() => runDbOperation('get_sync_status')} />
-          <DbAdminAction title="Verify DB" description="Verify remote/local DB artifacts." onRun={() => runDbOperation('verify_db')} />
-          <DbAdminAction title="Compact WAL" description="Compact manifest segment list." onRun={() => runDbOperation('compact_wal')} />
-          <DbAdminAction title="Offload DB" description="Flush, close, and remove local DB files." danger onRun={() => runDbOperation('offload_db', {}, 'Offload requested')} />
-        </DbAdminGroup>
-
-        <DbAdminGroup title="Jobs" description="Inspect and manage async work for this DB.">
-          <DbAdminAction title="List Jobs" description="Recent jobs across import/export/backup/FTS/maintenance." onRun={() => runDbOperation('list_jobs', { limit: 50 })} />
-          <DbAdminAction title="List Import Jobs" description="Filter jobs to JSONL imports." onRun={() => runDbOperation('list_jobs', { job_type: 'import_jsonl', limit: 50 })} />
-          <DbAdminAction title="List Export Jobs" description="Filter jobs to JSONL exports." onRun={() => runDbOperation('list_jobs', { job_type: 'export_jsonl', limit: 50 })} />
-          <DbAdminAction title="List Backup Jobs" description="Filter jobs to backups." onRun={() => runDbOperation('list_jobs', { job_type: 'create_backup', limit: 50 })} />
-        </DbAdminGroup>
-      </div>
-
-      <section className="grid gap-4 xl:grid-cols-2">
-        <section className="panel">
-          <div className="panel-header">
-            <h3 className="text-sm font-semibold text-slate-950">Import JSONL</h3>
-            <p className="text-xs text-slate-500">Upload a local JSONL file directly to S3, or import from an existing local/S3 path.</p>
-          </div>
-          <div className="grid gap-3 p-4 md:grid-cols-2">
-            <Field label="Namespace" value={importForm.namespace} onChange={(namespace) => updateImport({ namespace })} placeholder="users" />
-            <label className="block">
-              <span className="field-label">On Conflict</span>
-              <select value={importForm.on_conflict} onChange={(event) => updateImport({ on_conflict: event.target.value })} className="field-input">
-                {['error', 'skip', 'replace', 'merge'].map((item) => <option key={item} value={item}>{item}</option>)}
-              </select>
-            </label>
-            <label className="block md:col-span-2">
-              <span className="field-label">Upload Local File to S3</span>
-              <input
-                type="file"
-                accept=".jsonl,.jsonl.zst,application/x-ndjson,application/zstd"
-                onChange={(event) => {
-                  setImportFile(event.target.files?.[0] || null);
-                  setUploadProgress(null);
-                }}
-                className="field-input file:mr-3 file:rounded-md file:border-0 file:bg-slate-100 file:px-3 file:py-1 file:text-xs file:font-semibold file:text-slate-700 hover:file:bg-slate-200"
-              />
-              <span className="mt-1 block text-[11px] text-slate-500">The browser uploads directly to the configured private S3 bucket. Kokoa does not buffer the file.</span>
-            </label>
-            <Field label="Source Hash (Optional)" value={importForm.source_hash} onChange={(source_hash) => updateImport({ source_hash })} placeholder="Client-generated content identity" className="md:col-span-2" />
-            {uploadProgress !== null ? (
-              <div className="md:col-span-2" aria-live="polite">
-                <div className="mb-1 flex justify-between text-[11px] font-semibold text-slate-600"><span>Upload Progress</span><span>{uploadProgress}%</span></div>
-                <div className="h-2 overflow-hidden rounded-full bg-slate-100"><div className="h-full bg-primary-action transition-all" style={{ width: `${uploadProgress}%` }} /></div>
-              </div>
-            ) : null}
-            <div className="md:col-span-2 flex justify-end">
-              <button type="button" onClick={uploadAndImport} disabled={uploading || !importFile || !importForm.namespace} className="btn-primary disabled:cursor-not-allowed disabled:opacity-50">
-                {uploading ? `Uploading ${uploadProgress || 0}%` : 'Upload & Start Import'}
-              </button>
-            </div>
-            <div className="md:col-span-2 flex items-center gap-3 text-[10px] font-bold uppercase tracking-[0.16em] text-slate-400"><span className="h-px flex-1 bg-slate-200" /><span>Or Use Existing Path</span><span className="h-px flex-1 bg-slate-200" /></div>
-            <Field label="Source Path" value={importForm.source_path} onChange={(source_path) => updateImport({ source_path })} placeholder="/tmp/data.jsonl.zst or s3://bucket/path/file" className="md:col-span-2" />
-            <label className="flex items-center gap-2 text-xs font-semibold text-slate-700"><input type="checkbox" checked={importForm.ignore_input_id} onChange={(event) => updateImport({ ignore_input_id: event.target.checked })} /> Ignore Input Id</label>
-            <label className="flex items-center gap-2 text-xs font-semibold text-slate-700"><input type="checkbox" checked={importForm.allow_system_timestamps} onChange={(event) => updateImport({ allow_system_timestamps: event.target.checked })} /> Allow System Timestamps</label>
-            <div className="md:col-span-2 flex justify-end">
-              <button onClick={() => importForm.namespace && importForm.source_path ? runDbOperation('import_jsonl', importPayload(importForm), 'Import job created', { namespace: importForm.namespace }) : showToast('Namespace and source path are required', true)} className="btn-primary">Start Import</button>
-            </div>
-          </div>
-        </section>
-
-        <section className="panel">
-          <div className="panel-header">
-            <h3 className="text-sm font-semibold text-slate-950">Export JSONL</h3>
-            <p className="text-xs text-slate-500">Create an async export job for a namespace or all documents.</p>
-          </div>
-          <div className="grid gap-3 p-4 md:grid-cols-2">
-            <Field label="Namespace" value={exportForm.namespace} onChange={(namespace) => updateExport({ namespace })} placeholder="users or blank for all" />
-            <Field label="Target Path" value={exportForm.target_path} onChange={(target_path) => updateExport({ target_path })} placeholder="/exports/users or s3://bucket/path" />
-            <label className="flex items-center gap-2 text-xs font-semibold text-slate-700"><input type="checkbox" checked={exportForm.compress} onChange={(event) => updateExport({ compress: event.target.checked })} /> Compress .zst</label>
-            <label className="flex items-center gap-2 text-xs font-semibold text-slate-700"><input type="checkbox" checked={exportForm.include_system_timestamps} onChange={(event) => updateExport({ include_system_timestamps: event.target.checked })} /> Include System Timestamps</label>
-            <label className="flex items-center gap-2 text-xs font-semibold text-slate-700"><input type="checkbox" checked={exportForm.include_archive} onChange={(event) => updateExport({ include_archive: event.target.checked })} /> Include Archive</label>
-            <div className="flex justify-end">
-              <button onClick={() => runDbOperation('export_jsonl', exportPayload(exportForm), 'Export job created', exportForm.namespace ? { namespace: exportForm.namespace } : {})} className="btn-primary">Start Export</button>
-            </div>
-          </div>
-        </section>
-      </section>
-
-      <div className="grid gap-4 xl:grid-cols-2">
-        <DbAdminGroup title="Backups" description="Create and inspect point-in-time backups.">
-          <div className="mini-card md:col-span-2">
-            <Field label="Backup Tag" value={backupTag} onChange={setBackupTag} placeholder="daily, before-migration" />
-            <div className="mt-3 flex flex-wrap gap-2">
-              <button onClick={() => runDbOperation('create_backup', backupTag ? { backup_tag: backupTag } : {}, 'Backup job created')} className="btn-primary">Create Backup</button>
-              <button onClick={() => runDbOperation('list_backups', { limit: 50 })} className="btn-secondary">List Backups</button>
-            </div>
-          </div>
-        </DbAdminGroup>
-
-        <DbAdminGroup title="Artifact Downloads" description="Download completed exports, backups, or immutable snapshots directly from S3.">
-          <div className="mini-card md:col-span-2">
-            <div className="grid gap-3 sm:grid-cols-2">
-              <label className="block">
-                <span className="field-label">Artifact Type</span>
-                <select
-                  value={downloadForm.type}
-                  onChange={(event) => setDownloadForm({ type: event.target.value, id: '', latest: false })}
-                  className="field-input"
-                >
-                  <option value="export">Export</option>
-                  <option value="backup">Backup</option>
-                  <option value="snapshot">Snapshot</option>
-                </select>
-              </label>
-              <Field
-                label={downloadForm.type === 'export' ? 'Export Job ID' : downloadForm.type === 'backup' ? 'Backup ID' : 'Snapshot ID'}
-                value={downloadForm.id}
-                onChange={(id) => setDownloadForm((previous) => ({ ...previous, id }))}
-                disabled={downloadForm.type === 'snapshot' && downloadForm.latest}
-                placeholder="Paste the catalog ID"
-              />
-            </div>
-            {downloadForm.type === 'snapshot' ? (
-              <label className="mt-3 flex items-center gap-2 text-xs font-semibold text-slate-700">
-                <input
-                  type="checkbox"
-                  checked={downloadForm.latest}
-                  onChange={(event) => setDownloadForm((previous) => ({ ...previous, latest: event.target.checked }))}
-                />
-                Download Current Snapshot
-              </label>
-            ) : null}
-            <div className="mt-3 flex items-center justify-between gap-3">
-              <span className="text-[11px] text-slate-500">The signed link expires after five minutes.</span>
-              <button type="button" onClick={downloadArtifact} className="btn-primary">Download</button>
-            </div>
-          </div>
-        </DbAdminGroup>
-
-        <DbAdminGroup title="Indexes & Search" description="JSON indexes and FTS lifecycle controls.">
-          <DbAdminAction title="List Indexes" description="List JSON/manual/auto indexes." onRun={() => runDbOperation('list_indexes')} />
-          <DbAdminAction title="Get System Config" description="Inspect DB config flags, including FTS enabled." onRun={() => runDbOperation('get_system_config')} />
-          <DbAdminAction title="Enable FTS Access" description="Set DB-level FTS access flag true." onRun={() => runDbOperation('enable_fts_index', { enable: true }, 'FTS access enabled')} />
-          <DbAdminAction title="Disable FTS Access" description="Set DB-level FTS access flag false." onRun={() => runDbOperation('enable_fts_index', { enable: false }, 'FTS access disabled')} />
-          <DbAdminAction title="Reindex FTS" description="Queue FTS rebuild/backfill." onRun={() => runDbOperation('reindex_fts', {}, 'FTS reindex queued')} />
-          <DbAdminAction title="Drop FTS Index" description="Queue FTS index removal." danger onRun={() => runDbOperation('drop_fts_index', {}, 'FTS drop queued')} />
-        </DbAdminGroup>
-      </div>
-
-      <DbAdminGroup title="Maintenance" description="DB maintenance jobs and lifecycle utilities.">
-        <DbAdminAction title="Vacuum DB" description="Queue SQLite VACUUM compaction." onRun={() => runDbOperation('vacuum_db', {}, 'Vacuum queued')} />
-        <DbAdminAction title="Reap DB" description="Run TTL reaper now." onRun={() => runDbOperation('reap_db', {}, 'Reaper executed')} />
-        <DbAdminAction title="Recompute Stats" description="Queue global stats recomputation." onRun={() => runDbOperation('recompute_stats', {}, 'Stats recompute queued')} />
-        <DbAdminAction title="Load DB" description="Warm/load DB in storage-backed mode." onRun={() => runDbOperation('load_db')} />
-      </DbAdminGroup>
-
-      <section className="panel border-rose-200">
-        <div className="panel-header border-rose-200 bg-rose-50/60">
-          <h3 className="text-sm font-semibold text-rose-900">Danger Zone</h3>
-          <p className="text-xs text-rose-700">Deletion first creates a point-in-time snapshot and tagged archive backup, then removes the live local and S3 database artifacts.</p>
-        </div>
-        <div className="grid gap-3 p-4 md:grid-cols-[minmax(0,1fr)_auto] md:items-end">
-          <Field
-            label={`Enter ${db} to confirm`}
-            value={deleteConfirmation}
-            onChange={setDeleteConfirmation}
-            placeholder={db}
-          />
-          <button
-            type="button"
-            onClick={deleteDatabase}
-            disabled={deleteConfirmation !== db}
-            className="btn-danger disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            Archive & Delete Database
-          </button>
-        </div>
-      </section>
-
-      <section className="panel">
-        <div className="panel-header">
-          <h3 className="text-sm font-semibold text-slate-950">Last Result</h3>
-          <p className="text-xs text-slate-500">Raw response from the latest DB admin operation.</p>
-        </div>
-        <ResponsePanel data={response || { status: 'idle', message: 'Run a DB admin operation to see a response.' }} durationMs={durationMs} />
-      </section>
-    </section>
-  );
-}
-
-function DbAdminGroup({ title, description, children }) {
-  return (
-    <section className="panel">
-      <div className="panel-header">
-        <h3 className="text-sm font-semibold text-slate-950">{title}</h3>
-        <p className="text-xs text-slate-500">{description}</p>
-      </div>
-      <div className="grid gap-3 p-4 md:grid-cols-2">{children}</div>
-    </section>
-  );
-}
-
-function DbAdminAction({ title, description, onRun, danger = false }) {
-  return (
-    <div className="mini-card">
-      <div className="flex items-start justify-between gap-3">
-        <div>
-          <h4 className="text-sm font-semibold text-slate-950">{title}</h4>
-          <p className="mt-1 text-xs text-slate-500">{description}</p>
-        </div>
-        <button onClick={onRun} className={danger ? 'btn-danger px-2 py-1 text-xs' : 'btn-label-secondary'}>Run</button>
-      </div>
-    </div>
-  );
-}
-
-function exportPayload(form) {
-  const payload = {
-    target_path: form.target_path,
-    compress: form.compress,
-    include_system_timestamps: form.include_system_timestamps,
-    include_archive: form.include_archive
-  };
-  if (!form.namespace) payload.scope = 'all';
-  return payload;
-}
-
-function importPayload(form) {
-  const payload = {
-    source_path: form.source_path,
-    on_conflict: form.on_conflict,
-    ignore_input_id: form.ignore_input_id,
-    allow_system_timestamps: form.allow_system_timestamps
-  };
-  if (form.source_hash) payload.source_hash = form.source_hash;
-  return payload;
+  return <span className="max-w-full break-all rounded border border-panel-line bg-white px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase text-slate-600">{column.type || 'TEXT'}</span>;
 }
 
 function EmptyCards({ message }) {
   return <div className="col-span-full rounded-lg border border-dashed border-slate-300 bg-slate-50 p-8 text-center text-sm text-slate-500">{message}</div>;
-}
-
-function dbLabel(db) {
-  return String(db?.db || db?.path || db?.name || db || '');
 }
 
 function dbInventoryCacheKey(storageKey) {
@@ -6073,86 +4292,32 @@ function saveDbInventoryCache(storageKey, items) {
   return payload;
 }
 
-function buildDbFolderView(dbs, folderPath) {
-  const prefix = folderPath ? `${folderPath.replace(/^\/+|\/+$/g, '')}/` : '';
-  const folders = new Map();
-  const rows = [];
-  for (const db of dbs) {
-    const path = dbInventoryPath(db);
-    if (!path) continue;
-    if (prefix && !path.startsWith(prefix)) continue;
-    const rest = prefix ? path.slice(prefix.length) : path;
-    const [head, ...tail] = rest.split('/').filter(Boolean);
-    if (!head) continue;
-    if (tail.length) {
-      const childPath = prefix ? `${prefix}${head}` : head;
-      const existing = folders.get(childPath) || { name: head, path: childPath, count: 0 };
-      existing.count += 1;
-      folders.set(childPath, existing);
-    } else {
-      rows.push(db);
-    }
-  }
-  return {
-    folders: [...folders.values()].sort((a, b) => a.name.localeCompare(b.name)),
-    dbs: rows.sort((a, b) => dbLabel(a).localeCompare(dbLabel(b)))
-  };
-}
-
-function buildDbDirectoryTree(dbs) {
-  const root = { name: '', path: '', count: 0, children: new Map() };
-  for (const db of dbs) {
-    const parts = dbInventoryPath(db).split('/').filter(Boolean);
-    parts.pop();
-    root.count += 1;
-    let parent = root;
-    const pathParts = [];
-    for (const name of parts) {
-      pathParts.push(name);
-      const path = pathParts.join('/');
-      if (!parent.children.has(name)) parent.children.set(name, { name, path, count: 0, children: new Map() });
-      parent = parent.children.get(name);
-      parent.count += 1;
-    }
-  }
-
-  function normalize(node) {
-    return {
-      ...node,
-      children: [...node.children.values()]
-        .sort((a, b) => a.name.localeCompare(b.name))
-        .map(normalize)
-    };
-  }
-  return normalize(root);
-}
-
 function selectedPathAncestors(path) {
-  const parts = String(path || '').split('/').filter(Boolean);
+  const parts = inventoryFolderParts(path);
   return parts.map((_, index) => parts.slice(0, index + 1).join('/'));
 }
 
-function dbInventoryPath(db) {
-  const logicalPath = dbLabel(db).replace(/^\/+|\/+$/g, '');
-  if (!logicalPath) return '';
-
-  const parts = logicalPath.split('/').filter(Boolean);
-  const name = parts.pop();
-  const uuidStem = String(name || '').match(/^([0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\..+)?$/i)?.[1] || '';
-  const compactUuid = uuidStem.replaceAll('-', '').toLowerCase();
-  if (!/^[0-9a-f]{32}$/.test(compactUuid)) return logicalPath;
-
-  return [...parts, compactUuid.slice(0, 1), compactUuid.slice(0, 2), name].join('/');
-}
-
-function dbInventoryParentPath(db) {
-  const parts = dbInventoryPath(db).split('/').filter(Boolean);
-  parts.pop();
-  return parts.join('/');
+function searchDbInventory(dbs, term) {
+  const query = term.replace(/^\/+|\/+$/g, '');
+  if (!query) return dbs;
+  const terms = query.split(/\s+/).map((part) => /^[0-9a-f-]+$/i.test(part) ? part.replaceAll('-', '') || part : part);
+  const matches = [];
+  for (const db of dbs) {
+    const path = dbLabel(db).toLowerCase();
+    const name = path.split('/').pop();
+    const dashedUuid = name.match(/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?=\.|$)/)?.[0];
+    const uuid = dashedUuid?.replaceAll('-', '') || name;
+    if (!terms.every((part) => path.includes(part) || uuid.includes(part))) continue;
+    const score = query === path || query === name ? 0
+      : terms.every((part) => uuid.startsWith(part)) ? 1
+      : terms.every((part) => uuid.includes(part)) ? 2 : 3;
+    matches.push({ db, path, score });
+  }
+  return matches.sort((a, b) => a.score - b.score || a.path.localeCompare(b.path)).map(({ db }) => db);
 }
 
 function parentDbFolder(folderPath) {
-  const parts = String(folderPath || '').split('/').filter(Boolean);
+  const parts = inventoryFolderParts(folderPath);
   parts.pop();
   return parts.join('/');
 }
@@ -6200,7 +4365,6 @@ function buildCreateTableSql(tableName, columns) {
   const idLine = `  ${quoteIdent('id')} TEXT PRIMARY KEY UNIQUE DEFAULT (lower(hex(randomblob(16))))`;
   const lines = validColumns.map((column) => {
     const pieces = [quoteIdent(column.name), sqliteStorageType(column.type)];
-    if (column.primaryKey) pieces.push('PRIMARY KEY');
     if (column.notNull) pieces.push('NOT NULL');
     if (column.unique) pieces.push('UNIQUE');
     const defaultValue = String(column.defaultValue || '').trim();
@@ -6314,13 +4478,6 @@ function stripRowid(row) {
   return out;
 }
 
-function truthyLabel(value) {
-  if (value === true) return 'yes';
-  if (value === false) return 'no';
-  if (value === undefined || value === null) return 'n/a';
-  return String(value);
-}
-
 function truthy(value) {
   if (value === true || value === 1) return true;
   const text = String(value || '').trim().toLowerCase();
@@ -6331,47 +4488,11 @@ function isLoadedDb(db) {
   return db?.loaded === true || db?.is_loaded === true || db?.active === true;
 }
 
-function formatBytes(value) {
-  const num = Number(value || 0);
-  if (!Number.isFinite(num) || num <= 0) return '0 B';
-  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
-  let size = num;
-  let unit = 0;
-  while (size >= 1024 && unit < units.length - 1) {
-    size /= 1024;
-    unit += 1;
-  }
-  return `${size >= 10 || unit === 0 ? size.toFixed(0) : size.toFixed(1)} ${units[unit]}`;
-}
-
-function formatNumber(value) {
-  const num = Number(value || 0);
-  if (!Number.isFinite(num)) return '0';
-  return new Intl.NumberFormat().format(num);
-}
-
-function signedNumber(value) {
-  const num = Number(value || 0);
-  if (!Number.isFinite(num)) return '+0';
-  return `${num >= 0 ? '+' : ''}${formatNumber(num)}`;
-}
-
-function formatTimestamp(value) {
-  if (!value) return 'n/a';
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return String(value);
-  return date.toLocaleString();
-}
-
 function formatDuration(ms) {
   const value = Number(ms);
   if (!Number.isFinite(value)) return 'n/a';
   if (value < 1000) return `${Math.max(0, value).toFixed(value < 10 ? 1 : 0)}ms`;
   return `${(value / 1000).toFixed(value < 10000 ? 2 : 1)}s`;
-}
-
-function cleanPayload(value) {
-  return Object.fromEntries(Object.entries(value).filter(([, val]) => val !== undefined && val !== ''));
 }
 
 function compileFilterRules(rules) {
@@ -6478,10 +4599,19 @@ function normalizeDocumentForEdit(row) {
   return out;
 }
 
-function normalizeDocumentContentForDisplay(row) {
-  const out = normalizeDocumentForDisplay(row);
-  delete out._metadata;
-  return out;
+function documentDrawerInfo(row, namespace) {
+  const { _created_at: createdAt, _modified_at: modifiedAt, ...body } = normalizeDocumentForEdit(row);
+  return {
+    id: documentId(row),
+    namespace: namespaceFromRow(row) || namespace,
+    userId: documentUserId(row),
+    body,
+    metadata: row._metadata ?? {},
+    createdAt,
+    modifiedAt,
+    expiresAt: row._expires_at || row.data?._expires_at,
+    expiryBehavior: row._expiry_behavior || row.data?._expiry_behavior || 'archive'
+  };
 }
 
 function flattenDocumentForTable(value, prefix = '', out = {}) {
@@ -6580,7 +4710,7 @@ function parseCrudHash(hash) {
     return { mode: 'db', db: decodeURIComponent(dbParts.join('/')), tab };
   }
   if (mode === 'home') {
-    return { mode: 'home', db: '', tab: 'overview', folder: decodeURIComponent(rest.join('/')) };
+    return { mode: 'home', db: '', tab: 'overview', folder: inventoryFolderParts(decodeURIComponent(rest.join('/'))).join('/') };
   }
   return { mode: 'home', db: '', tab: 'overview', folder: '' };
 }

@@ -61,6 +61,24 @@ export function KokoaIcon({ name, className = 'h-4 w-4' }) {
         <path d="M4 5v7c0 1.7 3.6 3 8 3s8-1.3 8-3V5M4 12v7c0 1.7 3.6 3 8 3s8-1.3 8-3v-7" />
       </>
     ),
+    folder: <path d="M3 6a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" />,
+    pathGroup: (
+      <>
+        <rect x="9" y="3" width="6" height="5" rx="1" />
+        <path d="M12 8v4M6 16v-4h12v4" />
+        <rect x="3" y="16" width="6" height="5" rx="1" />
+        <rect x="15" y="16" width="6" height="5" rx="1" />
+      </>
+    ),
+    search: (
+      <>
+        <circle cx="11" cy="11" r="6" />
+        <path d="m16 16 4 4" />
+      </>
+    ),
+    refresh: (
+      <path d="M20 7v5h-5M4 17v-5h5M5.6 8a7 7 0 0 1 11.9-2.1L20 9M4 15l2.5 3.1A7 7 0 0 0 18.4 16" />
+    ),
     connection: (
       <>
         <path d="M9 7V3M15 7V3M7 7h10v3a5 5 0 0 1-5 5v0a5 5 0 0 1-5-5V7ZM12 15v6" />

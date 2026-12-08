@@ -31,6 +31,7 @@ pub async fn gateway(
         "list_commands"
             | "list_dbs"
             | "list_all_dbs"
+            | "system_get_storage_info"
             | "cleanup_temp_artifacts"
             | "system_get_inventory"
             | "system_refresh_inventory"
@@ -788,6 +789,7 @@ pub async fn meta_operations(
     "list_commands":{{"writes":false,"required":[],"optional":[],"description":"List all supported gateway operations as plain command names"}},
     "list_dbs":{{"writes":false,"required":[],"optional":[],"description":"List currently loaded/open dbs in this instance, including location flags (on_local,on_s3) and local file size (bytes) when present"}},
     "list_all_dbs":{{"writes":false,"required":[],"optional":[],"description":"List all known dbs. local mode: filesystem scan; s3 mode: union of loaded, local files, and remote manifests. Includes location flags (on_local,on_s3) and loaded flag"}},
+    "system_get_storage_info":{{"writes":false,"required":[],"optional":[],"description":"Report instance storage mode, local data directory and total file size, and configured S3 location, topology, and replication settings"}},
     "system_get_inventory":{{"writes":false,"required":[],"optional":["limit","offset"],"description":"List DB inventory from the always-on internal system catalog"}},
     "system_refresh_inventory":{{"writes":true,"required":[],"optional":[],"description":"Reinspect discoverable local/S3 DBs, update the internal system catalog inventory, and remove unavailable database rows"}},
     "purge_system_db":{{"writes":true,"required":[],"optional":[],"description":"Delete the local __kdb_system.db catalog and immediately rebuild it from currently discoverable databases"}},

@@ -21,7 +21,7 @@ use crate::storage::schema::init_schema_with_retry;
 #[derive(Clone)]
 pub struct LocalEngine {
     base_path: Arc<String>,
-    fts_enabled: bool,
+    fts_default_enabled: bool,
     max_active_dbs: usize,
     conns: Arc<DashMap<String, Connection>>,
     last_accessed: Arc<DashMap<String, u64>>,
@@ -31,10 +31,10 @@ pub struct LocalEngine {
 }
 
 impl LocalEngine {
-    pub fn new(base_path: String, fts_enabled: bool, max_active_dbs: usize) -> Self {
+    pub fn new(base_path: String, fts_default_enabled: bool, max_active_dbs: usize) -> Self {
         Self {
             base_path: Arc::new(base_path),
-            fts_enabled,
+            fts_default_enabled,
             max_active_dbs: max_active_dbs.max(1),
             conns: Arc::new(DashMap::new()),
             last_accessed: Arc::new(DashMap::new()),
@@ -94,7 +94,7 @@ impl LocalEngine {
             .connect()
             .map_err(|e| AppError::Internal(format!("connect db failed: {e}")))?;
 
-        init_schema_with_retry(&conn, self.fts_enabled).await?;
+        init_schema_with_retry(&conn, !exists && self.fts_default_enabled).await?;
 
         self.touch(&cache_key);
         self.conns.insert(cache_key, conn.clone());
@@ -472,16 +472,7 @@ impl LocalEngine {
 
     pub async fn db_local_file_size_bytes(&self, db_path: &str) -> AppResult<Option<u64>> {
         let (_, file_path) = resolve_db_file(self.base_path.as_str(), db_path)?;
-        let exists = tokio::fs::try_exists(&file_path)
-            .await
-            .map_err(|e| AppError::Internal(format!("failed to check db path: {e}")))?;
-        if !exists {
-            return Ok(None);
-        }
-        let meta = tokio::fs::metadata(&file_path)
-            .await
-            .map_err(|e| AppError::Internal(format!("failed to read db metadata: {e}")))?;
-        Ok(Some(meta.len()))
+        super::db_path::local_file_size(&file_path).await
     }
 
     pub async fn db_exists_local_only(&self, db_path: &str) -> AppResult<bool> {

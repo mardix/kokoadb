@@ -1,172 +1,163 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 import { useAdmin } from '../context/AdminContext.jsx';
-import { PageHeader } from './Layout.jsx';
+import { connectionEndpoint, normalizeBasePath } from '../lib/connectionProfiles.js';
+import { DataBrowserFrame } from './DataBrowserFrame.jsx';
+import { InstanceHeader } from './InstanceHeader.jsx';
+import { KokoaIcon } from './KokoaIcon.jsx';
 
 export function SettingsPanel() {
   const {
-    settings,
-    connections,
-    activeConnectionId,
-    updateConnectionSettings,
-    switchConnection,
-    createConnection,
-    duplicateConnection,
-    deleteConnection,
-    testConnection,
-    openDocs,
-    origin,
-    showToast
+    settings, connections, activeConnectionId, updateConnectionSettings, switchConnection,
+    createConnection, duplicateConnection, deleteConnection, testConnection, openDocs, showToast
   } = useAdmin();
-  const [mode, setMode] = useState('edit');
-  const [draft, setDraft] = useState(() => settingsToDraft(settings));
-  const [newConnection, setNewConnection] = useState(() => ({
-    name: 'New Connection',
-    endpoint: 'http://localhost:6543/_/kdb',
-    accessKey: '',
-    db: 'projects/db01.main',
-    namespace: ''
+  const [mode, setMode] = useState(connections.length ? 'edit' : 'new');
+  const [edits, setEdits] = useState(null);
+  const [newDraft, setNewDraft] = useState(() => newConnectionDraft(settings));
+  const [testing, setTesting] = useState(false);
+  const [lastTest, setLastTest] = useState(null);
+
+  const creating = mode === 'new' || !connections.length;
+  const savedDraft = useMemo(() => settingsToDraft(settings), [settings]);
+  const draft = edits?.base === savedDraft ? edits.form : savedDraft;
+  const form = creating ? newDraft : draft;
+  const resolved = draftToSettings(form);
+  const dirty = !sameConnectionDraft(draft, savedDraft);
+  const canSave = Boolean(form.endpoint.trim()) && (creating || dirty);
+  const testStatus = lastTest?.form === form ? lastTest.ok : null;
+  const items = connections.map(({ id, settings: connection }) => ({
+    id,
+    label: connection.name || 'Connection',
+    subtitle: connectionEndpoint(connection),
+    icon: <KokoaIcon name="connection" />
   }));
 
-  useEffect(() => {
-    setDraft(settingsToDraft(settings));
-  }, [activeConnectionId, settings]);
-
-  useEffect(() => {
-    if (!connections.length) setMode('new');
-  }, [connections.length]);
-
-  const savedDraft = useMemo(() => settingsToDraft(settings), [settings]);
-  const dirty = !sameConnectionDraft(draft, savedDraft);
-  const draftSettings = draftToSettings(draft);
-
-  function updateDraft(patch) {
-    setDraft((prev) => ({ ...prev, ...patch }));
-  }
-
-  function updateNewConnection(patch) {
-    setNewConnection((prev) => ({ ...prev, ...patch }));
+  function update(field, value) {
+    if (creating) setNewDraft((current) => ({ ...current, [field]: value }));
+    else setEdits({ base: savedDraft, form: { ...draft, [field]: value } });
   }
 
   async function pingDraft() {
-    await testConnection(draftSettings);
+    setTesting(true);
+    try {
+      const response = await testConnection(resolved);
+      setLastTest({ form, ok: Boolean(response) });
+    } finally {
+      setTesting(false);
+    }
   }
 
-  async function pingNewConnection() {
-    await testConnection(draftToSettings(newConnection));
-  }
-
-  function saveDraft() {
-    if (!dirty) return;
-    updateConnectionSettings(activeConnectionId, draftSettings);
-    showToast('Connection saved');
-  }
-
-  function resetDraft() {
-    setDraft(savedDraft);
-  }
-
-  function submitNewConnection() {
-    createConnection(draftToSettings(newConnection));
-    setMode('edit');
-    setNewConnection({ name: 'New Connection', endpoint: 'http://localhost:6543/_/kdb', accessKey: '', db: 'projects/db01.main', namespace: '' });
+  function save(event) {
+    event.preventDefault();
+    if (!canSave) return;
+    if (creating) {
+      createConnection(resolved);
+      setNewDraft(newConnectionDraft(settings));
+      setMode('edit');
+    } else {
+      updateConnectionSettings(activeConnectionId, resolved);
+      setEdits(null);
+      showToast('Connection saved');
+    }
   }
 
   function selectConnection(id) {
-    void switchConnection(id);
+    setEdits(null);
+    setLastTest(null);
     setMode('edit');
+    void switchConnection(id);
   }
 
   return (
-    <section className="space-y-4">
-      <PageHeader
-        eyebrow="Connections"
-        title="Settings"
-        description="Manage multiple KokoaDB connections. Each connection keeps its own endpoint, access key, selected DB, namespace, inventory cache, and request history."
-        actions={<button onClick={openDocs} className="btn-secondary">Open /doc</button>}
+    <section aria-label="Connections" className="space-y-3">
+      <InstanceHeader
+        title="Connections"
+        icon="connection"
+        description="Manage saved KDB hosts and their default database settings. Profiles are stored in this browser."
+        showConnection={false}
+        actions={<button type="button" onClick={openDocs} className="btn-secondary">Open Docs</button>}
       />
-
-      <section className="grid gap-4 xl:grid-cols-[360px_minmax(0,1fr)]">
-        <div className="panel">
-          <div className="panel-header-row">
-            <div>
-              <h3 className="text-sm font-semibold text-slate-950">Connections</h3>
-              <p className="text-xs text-slate-500">Stored locally in this browser.</p>
+      <DataBrowserFrame
+        label="Saved Connections"
+        className="instance-admin-frame connection-frame"
+        items={items}
+        selected={creating ? '' : activeConnectionId}
+        onSelect={selectConnection}
+        showItemCount={false}
+        searchable={connections.length > 0}
+        searchPlaceholder="Search names or endpoints"
+        emptyMessage={connections.length ? 'No connections match.' : 'No saved connections yet.'}
+        actions={<button type="button" className="btn-primary" onClick={() => setMode('new')}>New Connection</button>}
+      >
+        <div className="admin-workspace-toolbar">
+          <div>
+            <h3>{creating ? 'New Connection' : settings.name || 'Edit Connection'}</h3>
+            <p>{creating ? 'Enter the full KDB base URL, including its path.' : 'Edit how this browser connects to this host.'}</p>
+          </div>
+          {!creating ? (
+            <div className="instance-page-actions">
+              <button type="button" onClick={duplicateConnection} className="btn-secondary">Duplicate</button>
+              <button type="button" disabled={connections.length < 2} title={connections.length < 2 ? 'Keep at least one saved connection' : undefined} onClick={() => {
+                if (window.confirm(`Remove the saved connection "${settings.name || 'Connection'}" from this browser?`)) deleteConnection(activeConnectionId);
+              }} className="btn-danger">Delete Connection</button>
             </div>
-            <button type="button" onClick={() => setMode('new')} className="btn-secondary">New</button>
-          </div>
-          <div className="space-y-2 p-3">
-            {connections.map((conn) => {
-              const active = conn.id === activeConnectionId && mode !== 'new';
-              return (
-                <button key={conn.id} type="button" onClick={() => selectConnection(conn.id)} className={`w-full rounded-md border px-3 py-3 text-left transition ${active ? 'border-primary bg-primary/10' : 'border-slate-200 bg-white hover:border-primary/40 hover:bg-primary/5'}`}>
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="truncate text-sm font-semibold text-slate-950">{conn.settings.name || 'Connection'}</div>
-                    {active ? <span className="rounded-full bg-primary-action px-2 py-0.5 text-[10px] font-semibold text-white">Active</span> : null}
-                  </div>
-                  <div className="mt-1 truncate font-mono text-xs text-slate-500">{connectionEndpoint(conn.settings)}</div>
-                </button>
-              );
-            })}
-          </div>
+          ) : null}
         </div>
-
-        {mode === 'new' ? (
-          <div className="panel">
+        <div className="admin-workspace-body">
+          <form onSubmit={save} className="panel admin-group">
             <div className="panel-header-row">
+              <div><h4>Endpoint & Access</h4><p>The access key stays in this browser and is not part of the URL.</p></div>
+            </div>
+            <div className="connection-form-section">
+              <div className="admin-fields">
+                <Field label="Connection Name" value={form.name} onChange={(value) => update('name', value)} placeholder="Local, Staging, Production" />
+                <Field label="Access Key" type="password" value={form.accessKey} onChange={(value) => update('accessKey', value)} placeholder="Optional" />
+                <Field label="KDB Endpoint" value={form.endpoint} onChange={(value) => update('endpoint', value)} placeholder="https://api.example.com/_/kdb" className="sm:col-span-2" />
+              </div>
+              <div className="connection-gateway-preview">
+                <span>Resolved Gateway</span>
+                <code>{form.endpoint.trim() ? `${connectionEndpoint(resolved)}/gateway` : '—'}</code>
+              </div>
+            </div>
+            <div className="connection-form-section border-t border-panel-line">
               <div>
-                <h3 className="text-sm font-semibold text-slate-950">New Connection</h3>
-                <p className="text-xs text-slate-500">Use the full KokoaDB endpoint path. Example: https://host/_/kdb</p>
+                <h4 className="stats-group-title">Workspace Defaults</h4>
+                <p className="mt-1 text-sm text-slate-600">Used when no database or namespace is selected.</p>
               </div>
-              <div className="flex flex-wrap gap-2">
-                <button type="button" onClick={pingNewConnection} className="btn-secondary">Ping</button>
-                <button type="button" onClick={() => setMode('edit')} disabled={!connections.length} className="btn-secondary">Cancel</button>
-              </div>
-            </div>
-            <div className="grid gap-4 p-4 lg:grid-cols-2">
-              <Field label="Connection Name" value={newConnection.name} onChange={(v) => updateNewConnection({ name: v })} placeholder="Local, Staging, Production" />
-              <Field label="KokoaDB Endpoint" value={newConnection.endpoint} onChange={(v) => updateNewConnection({ endpoint: v })} placeholder="https://api.example.com/_/kdb" />
-              <Field label="Default DB" value={newConnection.db} onChange={(v) => updateNewConnection({ db: v })} placeholder="projects/db01.main" />
-              <Field label="Default Namespace" value={newConnection.namespace} onChange={(v) => updateNewConnection({ namespace: v })} placeholder="ie: posts" />
-              <Field label="Access Key" type="password" value={newConnection.accessKey} onChange={(v) => updateNewConnection({ accessKey: v })} placeholder="optional" className="lg:col-span-2" />
-              <div className="lg:col-span-2 rounded-lg bg-slate-50 p-3 font-mono text-xs text-slate-600">Resolved gateway: {connectionEndpoint(draftToSettings(newConnection))}/gateway</div>
-              <div className="lg:col-span-2 flex flex-wrap gap-2">
-                <button type="button" onClick={submitNewConnection} className="btn-primary">Create Connection</button>
-                <button type="button" onClick={pingNewConnection} className="btn-secondary">Ping</button>
-                <button type="button" onClick={() => setMode('edit')} disabled={!connections.length} className="btn-secondary">Cancel</button>
+              <div className="admin-fields">
+                <Field label="Default Database" value={form.db} onChange={(value) => update('db', value)} placeholder="projects/db01.main" />
+                <Field label="Default Namespace" value={form.namespace} onChange={(value) => update('namespace', value)} placeholder="Optional" />
               </div>
             </div>
-          </div>
-        ) : (
-          <div className="panel">
-            <div className="panel-header-row">
-              <div>
-                <h3 className="text-sm font-semibold text-slate-950">Edit Connection</h3>
-                <p className="text-xs text-slate-500">These options are scoped to the selected connection.</p>
+            <div className="connection-form-footer">
+              <div className="flex flex-wrap items-center gap-2">
+                <button type="button" onClick={pingDraft} disabled={testing || !form.endpoint.trim()} className="btn-secondary">{testing ? 'Testing…' : 'Ping'}</button>
+                <span role="status" className={testStatus === false ? 'text-sm text-danger' : 'text-sm text-slate-700'}>
+                  {testStatus === true ? 'Ping successful' : testStatus === false ? 'Ping failed' : !creating ? dirty ? 'Unsaved changes' : 'Saved' : ''}
+                </span>
               </div>
-              <div className="flex flex-wrap gap-2">
-                <button type="button" onClick={pingDraft} className="btn-secondary">Ping</button>
-                <button type="button" onClick={saveDraft} disabled={!dirty} className="btn-primary">Save</button>
-                <button type="button" onClick={resetDraft} disabled={!dirty} className="btn-secondary">Reset</button>
-                <button type="button" onClick={duplicateConnection} className="btn-secondary">Duplicate</button>
-                <button type="button" onClick={() => deleteConnection(activeConnectionId)} className="btn-danger">Delete</button>
-              </div>
-            </div>
-            <div className="grid gap-4 p-4 lg:grid-cols-2">
-              <Field label="Connection Name" value={draft.name} onChange={(v) => updateDraft({ name: v })} placeholder="Local, Staging, Production" />
-              <Field label="KokoaDB Endpoint" value={draft.endpoint} onChange={(v) => updateDraft({ endpoint: v })} placeholder="https://api.example.com/_/kdb" />
-              <Field label="Default DB" value={draft.db} onChange={(v) => updateDraft({ db: v })} placeholder="projects/db01.main" />
-              <Field label="Default Namespace" value={draft.namespace} onChange={(v) => updateDraft({ namespace: v })} placeholder="ie: posts" />
-              <Field label="Access Key" type="password" value={draft.accessKey} onChange={(v) => updateDraft({ accessKey: v })} placeholder="X-Access-Key" className="lg:col-span-2" />
-              <div className="lg:col-span-2 flex flex-wrap items-center justify-between gap-2 rounded-lg bg-slate-50 p-3 font-mono text-xs text-slate-600">
-                <span>Resolved gateway: {connectionEndpoint(draftSettings)}/gateway</span>
-                <span className={dirty ? 'font-semibold text-amber-700' : 'font-semibold text-emerald-700'}>{dirty ? 'Unsaved changes' : 'Saved'}</span>
+              <div className="flex flex-wrap items-center gap-2">
+                {creating ? (
+                  <button type="button" onClick={() => setMode('edit')} disabled={!connections.length} className="btn-secondary">Cancel</button>
+                ) : (
+                  <button type="button" onClick={() => { setEdits(null); setLastTest(null); }} disabled={!dirty} className="btn-secondary">Reset</button>
+                )}
+                <button type="submit" disabled={!canSave} className="btn-primary">{creating ? 'Create Connection' : 'Save Changes'}</button>
               </div>
             </div>
-          </div>
-        )}
-      </section>
+          </form>
+        </div>
+      </DataBrowserFrame>
     </section>
   );
+}
+function newConnectionDraft(settings) {
+  return {
+    name: 'New Connection',
+    endpoint: connectionEndpoint(settings),
+    accessKey: '',
+    db: 'projects/db01.main',
+    namespace: ''
+  };
 }
 
 export function Field({ label, value, onChange, placeholder, type = 'text', className = '', disabled = false, readOnly = false }) {
@@ -242,14 +233,4 @@ function parseEndpoint(value) {
     }
     return { serverUrl: clean || 'http://localhost:6543', basePath: '/_/kdb' };
   }
-}
-
-function connectionEndpoint(settings) {
-  const server = String(settings?.serverUrl || '').replace(/\/+$/, '');
-  return `${server}${normalizeBasePath(settings?.basePath)}`;
-}
-
-function normalizeBasePath(value) {
-  const path = String(value || '/_/kdb').trim() || '/_/kdb';
-  return `/${path.replace(/^\/+|\/+$/g, '')}`;
 }

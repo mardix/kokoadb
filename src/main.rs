@@ -6,6 +6,7 @@ mod diagnostics;
 mod error;
 mod query;
 mod service;
+mod sql_wire;
 mod state;
 mod storage;
 mod system_log;
@@ -67,9 +68,13 @@ async fn main() {
         .as_ref()
         .map(|c| c.preload_dbs.clone())
         .unwrap_or_default();
-    let manager = MultiDbManager::new(cfg.storage.clone(), true, cfg.runtime.max_active_dbs);
+    let manager = MultiDbManager::new(
+        cfg.storage.clone(),
+        cfg.fts_default_enabled,
+        cfg.runtime.max_active_dbs,
+    );
     let system_catalog = Some(SystemCatalog::new(cfg.storage.data_dir.clone()));
-    let app_state = AppState::new(
+    let mut app_state = AppState::new(
         manager,
         cfg.server.base_path.clone(),
         cfg.server.admin_ui_enabled,
@@ -588,6 +593,14 @@ async fn main() {
         }
     }
 
+    app_state.sql_connection = match sql_wire::start(&app_state, &cfg.storage.data_dir).await {
+        Ok(info) => info,
+        Err(err) => {
+            system_log::error(app_state.system_catalog.as_ref(), "sql_wire.start_failed", None, err).await;
+            std::process::exit(1);
+        }
+    };
+
     let addr = SocketAddr::from((cfg.server.host, cfg.server.port));
 
     let listener = match tokio::net::TcpListener::bind(addr).await {
@@ -1010,7 +1023,6 @@ mod write_coordinator_repro_tests {
                 ],
             ).await.unwrap();
         }
-        crate::storage::schema::set_bool_config(&conn, "fts_enabled", true).await.unwrap();
         let search_request = |term: &str, sort: Option<Value>| GatewayRequest {
             db: Some(db_path.to_string()),
             operation: "query".to_string(),
@@ -1026,11 +1038,6 @@ mod write_coordinator_repro_tests {
                 ..Default::default()
             },
         };
-        let missing = crate::service::dispatcher::dispatch(
-            &search_state, db_path, search_request("release", None),
-        ).await.unwrap_err();
-        assert!(missing.to_string().contains("run reindex_fts"));
-        crate::storage::schema::reindex_fts(&conn).await.unwrap();
         for (term, sort, expected_id) in [
             ("release AND note", None, None),
             ("release-note", Some(json!("_namespace asc, _created_at desc, _id desc")), Some("fts-b")),

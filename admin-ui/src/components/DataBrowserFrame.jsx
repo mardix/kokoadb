@@ -5,6 +5,10 @@ export function DataBrowserFrame({
   items,
   selected,
   onSelect,
+  actions,
+  className = '',
+  showItemCount = true,
+  searchable = true,
   searchPlaceholder = 'Filter items...',
   emptyMessage = 'Nothing to display.',
   children
@@ -13,20 +17,21 @@ export function DataBrowserFrame({
   const visibleItems = useMemo(() => {
     const term = search.trim().toLowerCase();
     return term
-      ? items.filter((item) => String(item.label || item.id).toLowerCase().includes(term))
+      ? items.filter((item) => `${item.label || item.id} ${item.subtitle || ''}`.toLowerCase().includes(term))
       : items;
   }, [items, search]);
 
   return (
-    <section className="data-browser-frame">
+    <section className={`data-browser-frame ${className}`}>
       <aside className="data-browser-rail">
         <div className="data-browser-rail-header">
           <div>
             <h3>{label}</h3>
-            <p>{items.length} available</p>
+            {showItemCount ? <p>{items.length} available</p> : null}
           </div>
         </div>
-        <div className="data-browser-search-wrap">
+        {actions ? <div className="data-browser-rail-actions">{actions}</div> : null}
+        {searchable ? <div className="data-browser-search-wrap">
           <input
             value={search}
             onChange={(event) => setSearch(event.target.value)}
@@ -34,17 +39,21 @@ export function DataBrowserFrame({
             placeholder={searchPlaceholder}
             aria-label={`Filter ${label}`}
           />
-        </div>
+        </div> : null}
         <nav className="data-browser-list" aria-label={label}>
           {visibleItems.length ? visibleItems.map((item) => (
             <button
               key={item.id}
               type="button"
+              aria-current={selected === item.id ? 'true' : undefined}
               onClick={() => onSelect(item.id)}
               className={`data-browser-item ${selected === item.id ? 'data-browser-item-active' : ''}`}
             >
               <span className="data-browser-item-icon" aria-hidden="true">{item.icon || '▦'}</span>
-              <span className="data-browser-item-label" title={item.label}>{item.label}</span>
+              <span className="data-browser-item-label" title={item.label}>
+                {item.label}
+                {item.subtitle ? <span className="data-browser-item-description" title={item.subtitle}>{item.subtitle}</span> : null}
+              </span>
               {item.count !== undefined && item.count !== null ? <span className="data-browser-item-count">{formatCompact(item.count)}</span> : null}
             </button>
           )) : <p className="data-browser-empty">{emptyMessage}</p>}

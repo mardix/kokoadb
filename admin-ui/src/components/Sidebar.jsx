@@ -1,10 +1,11 @@
 import { useEffect, useState } from 'react';
 import { useAdmin } from '../context/AdminContext.jsx';
+import { inventoryFolderParts } from '../lib/inventoryFolders.js';
 import { KokoaIcon } from './KokoaIcon.jsx';
 
 const databaseSections = [
   { id: 'overview', label: 'Home', icon: 'overview', description: 'Database home' },
-  { id: 'crud', label: 'Data', icon: 'data', description: 'Documents and namespaces' },
+  { id: 'crud', label: 'DocumentDB', icon: 'data', description: 'Documents and namespaces' },
   { id: 'identity', label: 'Identity', icon: 'identity', description: 'Users and providers' },
   { id: 'files', label: 'Files', icon: 'files', description: 'File metadata' },
   { id: 'sqlite', label: 'SQL', icon: 'sql', description: 'Tables and SQL' },
@@ -39,7 +40,7 @@ export function Sidebar({ page, setPage, collapsed = false, onToggleCollapsed })
       <aside className="sidebar-shell sidebar-shell-collapsed items-center">
         <div className="sidebar-border flex w-full flex-col items-center border-b p-2.5">
           <button type="button" onClick={onToggleCollapsed} className="flex h-9 w-9 items-center justify-center rounded-md border border-white/10 bg-white/5 transition hover:bg-white/10" title="Expand Sidebar" aria-label="Expand Sidebar">
-            <img src="./brand/kokoadb-mark.svg" alt="" className="h-7 w-7 rounded-md" aria-hidden="true" />
+            <img src="./favicon.svg" alt="" className="h-7 w-7" />
           </button>
         </div>
         <nav className="flex flex-1 flex-col items-center gap-1.5 overflow-y-auto p-2.5">
@@ -71,8 +72,8 @@ export function Sidebar({ page, setPage, collapsed = false, onToggleCollapsed })
               ))}
             </div>
           ) : null}
-          <a href={`${origin}/doc`} target="_blank" rel="noreferrer" className="text-[10px] font-semibold text-slate-400 hover:text-sky-300" title="Open KokoaDB Docs">Docs</a>
-          <span className="font-mono text-[9px] text-slate-500" title={`KokoaDB ${formatVersion(serviceInfo?.version)}`}>{compactVersion(serviceInfo?.version)}</span>
+          <a href={`${origin}/doc`} target="_blank" rel="noreferrer" className="sidebar-muted text-[10px] font-semibold hover:text-white" title="Open KDB Docs">Docs</a>
+          <span className="sidebar-muted font-mono text-[9px]" title={`KDB ${formatVersion(serviceInfo?.version)}`}>{compactVersion(serviceInfo?.version)}</span>
           <div className={`h-2.5 w-2.5 rounded-full ${statusDot(status.tone)}`} title={status.text} />
         </div>
       </aside>
@@ -83,11 +84,11 @@ export function Sidebar({ page, setPage, collapsed = false, onToggleCollapsed })
     <aside className="sidebar-shell">
       <div className="sidebar-border border-b p-3">
         <div className="flex items-start justify-between gap-2">
-          <button type="button" onClick={() => setPage('home')} className="flex min-w-0 items-center gap-2 text-left" aria-label="Open KokoaDB Home">
-            <img src="./brand/kokoadb-mark.svg" alt="" className="h-8 w-8 shrink-0 rounded-md" aria-hidden="true" />
+          <button type="button" onClick={() => setPage('home')} className="flex min-w-0 items-center gap-2 text-left" aria-label="Open KDB Home">
+            <img src="./favicon.svg" alt="" className="h-8 w-8 shrink-0" />
             <span className="min-w-0">
-              <span className="block truncate text-base font-bold tracking-wide text-white">KOKOA<span className="text-cocoa">DB</span></span>
-              <span className="mt-0.5 block text-[9px] font-medium uppercase tracking-[0.14em] text-slate-400">Console</span>
+              <span className="block truncate text-base font-bold tracking-wide text-white">KDB</span>
+              <span className="sidebar-muted mt-0.5 block text-[9px] font-medium uppercase tracking-[0.14em]">Console</span>
             </span>
           </button>
           <button type="button" onClick={onToggleCollapsed} className="rounded-md border border-white/10 px-1.5 py-1 text-xs font-medium text-slate-400 transition hover:bg-white/10 hover:text-white" title="Collapse Sidebar" aria-label="Collapse Sidebar">←</button>
@@ -109,7 +110,7 @@ export function Sidebar({ page, setPage, collapsed = false, onToggleCollapsed })
         {stage === 'primary' ? (
           <div className="space-y-2">
             <div className="sidebar-section">Start</div>
-            <SidebarItem icon="home" title="Home" description="Welcome to KokoaDB" active={page === 'home'} onClick={() => setPage('home')} />
+            <SidebarItem icon="home" title="Home" description="Welcome to KDB" active={page === 'home'} onClick={() => setPage('home')} />
             {page !== 'home' ? (
               <>
                 <div className="sidebar-section mt-5">Instance</div>
@@ -149,11 +150,11 @@ export function Sidebar({ page, setPage, collapsed = false, onToggleCollapsed })
           </div>
         ) : null}
         <a href={`${origin}/doc`} target="_blank" rel="noreferrer" className="flex items-center justify-between rounded-md px-2 py-1.5 text-xs font-medium text-slate-300 transition hover:bg-white/10 hover:text-white">
-          <span>KokoaDB Docs</span>
+          <span>KDB Docs</span>
           <span aria-hidden="true">↗</span>
         </a>
-        <div className="mt-2 flex items-center justify-between px-2 text-[11px]"><span className="text-slate-500">Version</span><span className="font-mono text-slate-300">{formatVersion(serviceInfo?.version)}</span></div>
-        <div className="mt-2 flex items-center justify-between px-2 text-xs"><span className="text-slate-400">Status</span><span className={statusTone(status.tone)}>{status.text}</span></div>
+        <div className="mt-2 flex items-center justify-between px-2 text-[11px]"><span className="sidebar-muted">Version</span><span className="font-mono text-slate-300">{formatVersion(serviceInfo?.version)}</span></div>
+        <div className="mt-2 flex items-center justify-between px-2 text-xs"><span className="sidebar-muted">Status</span><span className={statusTone(status.tone)}>{status.text}</span></div>
       </div>
     </aside>
   );
@@ -172,7 +173,7 @@ function SidebarItem({ icon, title, description, active = false, compact = false
         {icon ? <KokoaIcon name={icon} className="h-4 w-4 shrink-0" /> : null}
         <div className="min-w-0">
           <div className={compact ? 'truncate text-xs font-medium leading-4' : 'truncate text-[13px] font-medium leading-4'}>{title}</div>
-          {!compact ? <div className="mt-0.5 truncate text-[11px] leading-4 text-slate-500">{description}</div> : null}
+          {!compact ? <div className="sidebar-muted mt-0.5 truncate text-[11px] leading-4">{description}</div> : null}
         </div>
       </div>
     </button>
@@ -189,7 +190,7 @@ function goBack(stage, folder = '') {
     return;
   }
   if (folder) {
-    const parts = String(folder).split('/').filter(Boolean);
+    const parts = inventoryFolderParts(folder);
     parts.pop();
     window.location.hash = parts.length ? `#crud/home/${encodeDbForHash(parts.join('/'))}` : '#crud/home';
     return;
@@ -238,7 +239,7 @@ function parseCrudHash(hash) {
     const dbParts = tab === maybeTab ? rest.slice(0, -1) : rest;
     return { db: decodeURIComponent(dbParts.join('/')), tab, folder: '' };
   }
-  if (mode === 'home') return { db: '', tab: 'overview', folder: decodeURIComponent(rest.join('/')) };
+  if (mode === 'home') return { db: '', tab: 'overview', folder: inventoryFolderParts(decodeURIComponent(rest.join('/'))).join('/') };
   return { db: '', tab: 'overview', folder: '' };
 }
 

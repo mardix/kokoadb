@@ -71,6 +71,9 @@ async fn dispatch_inner(
     if req.operation == "list_all_dbs" {
         return heap_future(list_all_dbs(state)).await;
     }
+    if req.operation == "system_get_storage_info" {
+        return heap_future(system_get_storage_info(state, req)).await;
+    }
     if req.operation == "cleanup_temp_artifacts" {
         return heap_future(cleanup_temp_artifacts(state, req)).await;
     }
@@ -256,7 +259,7 @@ async fn dispatch_inner(
         "get_db_stats" => heap_future(get_db_stats(state, db_path)).await,
         "snapshot_db_stats" => heap_future(snapshot_db_stats(state, db_path, &conn)).await,
         "query_db_stats" => heap_future(query_db_stats(&conn, req)).await,
-        "get_system_config" => heap_future(get_system_config(&conn)).await,
+        "get_system_config" => heap_future(get_system_config(&conn, state.sql_connection.as_ref())).await,
         "recompute_stats" => heap_future(recompute_stats(&conn, req)).await,
         "list_namespaces" => heap_future(list_collections(&conn)).await,
         "sql_list_tables" => heap_future(sql_list_tables(&conn)).await,

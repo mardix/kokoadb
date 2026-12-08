@@ -549,6 +549,7 @@ fn is_write_operation(operation: &str) -> bool {
             | "list_commands"
             | "list_dbs"
             | "list_all_dbs"
+            | "system_get_storage_info"
             | "system_get_inventory"
             | "system_get_db_status"
             | "system_query_db_stats"

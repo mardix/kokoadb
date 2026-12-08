@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useAdmin } from '../context/AdminContext.jsx';
 import { Field } from './SettingsPanel.jsx';
+import { StatsValues } from './DbSummaryMetrics.jsx';
 import { ResponsePanel } from './ResponsePanel.jsx';
 import { extractArray } from '../lib/results.js';
 
@@ -131,57 +132,53 @@ export function SystemCatalogPanel() {
   return (
     <div className="space-y-4">
       <section className="panel">
-        <div className="panel-header-row">
+        <div className="panel-header-row flex-wrap bg-primary-soft">
           <div>
             <h3 className="text-sm font-semibold text-slate-950">System Catalog</h3>
-            <p className="text-xs text-slate-500">Durable inventory, stats snapshots, and lifecycle events stored in the internal `__kdb_system.db` catalog.</p>
+            <p>Durable inventory, stats snapshots, and lifecycle events stored in <code>__kdb_system.db</code>.</p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <CatalogBadge enabled={catalogEnabled} />
             <button type="button" onClick={() => loadInventory()} className="btn-secondary">Load Inventory</button>
             <button type="button" onClick={refreshInventory} className="btn-primary">Refresh Inventory</button>
-            <button type="button" onClick={purgeSystemCatalog} className="btn-danger">Purge & Rebuild Catalog</button>
             <button type="button" onClick={() => snapshotStats('')} className="btn-secondary">Snapshot Active DBs</button>
           </div>
         </div>
-        <div className="grid gap-3 p-4 md:grid-cols-2 xl:grid-cols-5">
-          <MetricCard label="Known DBs" value={inventory.length} />
-          <MetricCard label="Loaded" value={inventory.filter((item) => item.loaded).length} />
-          <MetricCard label="Local" value={inventory.filter((item) => item.on_local).length} />
-          <MetricCard label="S3" value={inventory.filter((item) => item.on_s3).length} />
-          <MetricCard label="Queued Writes" value={inventory.reduce((sum, item) => sum + Number(item.write_queue_depth || 0), 0)} />
+        <div className="stats-group system-catalog-counts pt-0">
+          <StatsValues values={[
+            ['Listed Databases', formatNumber(inventory.length)],
+            ['Loaded', formatNumber(inventory.filter((item) => item.loaded).length)],
+            ['Local', formatNumber(inventory.filter((item) => item.on_local).length)],
+            ['S3', formatNumber(inventory.filter((item) => item.on_s3).length)],
+            ['Queued Writes', formatNumber(inventory.reduce((sum, item) => sum + Number(item.write_queue_depth || 0), 0))]
+          ]} />
         </div>
       </section>
 
-      <section className="grid gap-4 xl:grid-cols-[minmax(0,1.5fr)_minmax(23rem,0.75fr)]">
-        <div className="panel min-w-0">
-          <div className="panel-header-row">
+      <section className="grid min-w-0 gap-3 2xl:grid-cols-[minmax(0,1.5fr)_minmax(18rem,0.75fr)]">
+        <div className="panel min-w-0 overflow-hidden">
+          <div className="panel-header">
             <div>
               <h3 className="text-sm font-semibold text-slate-950">Database Inventory</h3>
               <p className="text-xs text-slate-500">Search, select, and inspect every DB known to the system catalog.</p>
             </div>
-            <div className="flex flex-wrap items-center gap-2">
-              <input
-                value={search}
-                onChange={(event) => setSearch(event.target.value)}
-                placeholder="Search DB..."
-                className="mini-input w-56"
-              />
-              <input value={limit} onChange={(event) => setLimit(event.target.value)} className="mini-input w-20" aria-label="Limit" />
-              <input value={offset} onChange={(event) => setOffset(event.target.value)} className="mini-input w-20" aria-label="Offset" />
-            </div>
+          </div>
+          <div className="system-catalog-filters">
+            <Field label="Search Databases" value={search} onChange={setSearch} placeholder="Filter by path" />
+            <Field label="Limit" value={limit} onChange={setLimit} type="number" />
+            <Field label="Offset" value={offset} onChange={setOffset} type="number" />
           </div>
           <InventoryTable rows={filteredInventory} selectedDb={selectedDb} onSelect={(db) => { setSelectedDb(db); void loadDbStatus(db); }} />
         </div>
 
         <div className="space-y-4">
-          <DbStatusCard row={selectedRow} status={statusResponse?.data} onLoad={() => loadDbStatus()} onSnapshot={() => snapshotStats()} onStats={() => queryStats()} onEvents={() => listEvents()} />
+          <DbStatusCard row={selectedRow} status={statusResponse?.data?.live?.db === selectedDb ? statusResponse.data : null} onLoad={() => loadDbStatus()} onSnapshot={() => snapshotStats()} onStats={() => queryStats()} onEvents={() => listEvents()} />
           <section className="panel">
             <div className="panel-header">
               <h3 className="text-sm font-semibold text-slate-950">History Filters</h3>
               <p className="text-xs text-slate-500">Use RFC3339 timestamps or date/time-local values for stats windows.</p>
             </div>
-            <div className="space-y-3 p-4">
+            <div className="admin-form">
               <Field label="Start" value={start} onChange={setStart} placeholder="2026-07-06T00:00:00Z" />
               <Field label="End" value={end} onChange={setEnd} placeholder="2026-07-06T23:59:59Z" />
               <div className="flex flex-wrap gap-2">
@@ -195,12 +192,20 @@ export function SystemCatalogPanel() {
         </div>
       </section>
 
-      <section className="grid gap-4 xl:grid-cols-2">
-        <ResponsePanel title="Stats Snapshots" data={statsResponse || { status: 'idle', message: 'Run Query DB Stats or Snapshot Active DBs.' }} durationMs={durationMs} />
-        <ResponsePanel title="Catalog Events" data={eventsResponse || { status: 'idle', message: 'Run DB Events or All Events.' }} durationMs={durationMs} />
+      {statsResponse ? <div className="admin-result"><ResponsePanel title="Stats Snapshots" data={statsResponse} workspace /></div> : null}
+      {eventsResponse ? <div className="admin-result"><ResponsePanel title="Catalog Events" data={eventsResponse} workspace /></div> : null}
+      {lastResponse ? (
+        <details className="panel min-w-0 overflow-hidden">
+          <summary className="px-4 py-3 text-sm font-semibold text-slate-900">Last System Catalog Response</summary>
+          <ResponsePanel title="Catalog Response" data={lastResponse} durationMs={durationMs} workspace />
+        </details>
+      ) : null}
+      <section className="panel admin-group admin-group-danger">
+        <div className="panel-header-row">
+          <div><h4>Rebuild the Catalog</h4><p>Purging removes the catalog’s historical snapshots and events, not the databases themselves.</p></div>
+          <button type="button" onClick={purgeSystemCatalog} className="btn-danger">Purge & Rebuild Catalog</button>
+        </div>
       </section>
-
-      <ResponsePanel title="Last System Catalog Response" data={lastResponse || { status: 'idle', message: 'Load system catalog inventory to begin.' }} durationMs={durationMs} />
     </div>
   );
 }
@@ -216,7 +221,7 @@ function InventoryTable({ rows, selectedDb, onSelect }) {
     );
   }
   return (
-    <div className="max-h-[32rem] overflow-auto p-4">
+    <div className="stats-table-scroll" role="region" aria-label="Catalog inventory table" tabIndex={0}>
       <table className="data-grid min-w-[1080px]">
         <thead>
           <tr>
@@ -229,13 +234,17 @@ function InventoryTable({ rows, selectedDb, onSelect }) {
             <th className="data-grid-head">Documents</th>
             <th className="data-grid-head">Queue</th>
             <th className="data-grid-head">Updated</th>
-            <th className="data-grid-head">Action</th>
           </tr>
         </thead>
         <tbody>
           {rows.map((row) => (
-            <tr key={row.db} className={`${row.db === selectedDb ? 'bg-sky-50' : 'odd:bg-white even:bg-slate-50'}`}>
-              <td className="data-grid-cell max-w-[18rem] truncate font-semibold" title={row.db}>{row.db}</td>
+            <tr key={row.db} className={`${row.db === selectedDb ? 'bg-primary-selected' : 'odd:bg-white even:bg-slate-50'}`}>
+              <td className="data-grid-cell">
+                <div className="flex max-w-[14rem] flex-wrap items-center gap-2">
+                  <span className="min-w-0 truncate font-semibold" title={row.db}>{row.db}</span>
+                  <button type="button" onClick={() => onSelect(row.db)} className="btn-label-secondary">Inspect</button>
+                </div>
+              </td>
               <td className="data-grid-cell"><StatusPill value={row.status} active={row.active} loaded={row.loaded} /></td>
               <td className="data-grid-cell">{row.storage_mode || 'n/a'}</td>
               <td className="data-grid-cell"><LocationPills row={row} /></td>
@@ -244,9 +253,6 @@ function InventoryTable({ rows, selectedDb, onSelect }) {
               <td className="data-grid-cell">{formatNumber(row.document_count)}</td>
               <td className="data-grid-cell">{formatNumber(row.write_queue_depth)}</td>
               <td className="data-grid-cell">{formatShortDate(row.updated_at)}</td>
-              <td className="data-grid-cell">
-                <button type="button" onClick={() => onSelect(row.db)} className="btn-label-secondary">Inspect</button>
-              </td>
             </tr>
           ))}
         </tbody>
@@ -257,26 +263,27 @@ function InventoryTable({ rows, selectedDb, onSelect }) {
 
 function DbStatusCard({ row, status, onLoad, onSnapshot, onStats, onEvents }) {
   const live = status?.live || row || {};
+  const details = [
+    ['Status', live.status || 'n/a'], ['Storage', live.storage_mode || 'n/a'],
+    ['Loaded', yesNo(live.loaded)], ['Active', yesNo(live.active)],
+    ['Documents', formatNumber(live.document_count)], ['Archives', formatNumber(live.archive_count)],
+    ['Pending', formatNumber(live.pending_write_count)], ['Queue Depth', formatNumber(live.write_queue_depth)]
+  ];
   return (
     <section className="panel">
       <div className="panel-header">
         <h3 className="text-sm font-semibold text-slate-950">Selected DB</h3>
         <p className="mt-1 truncate font-mono text-xs text-slate-500">{live.db || 'Select a DB from inventory'}</p>
       </div>
-      <div className="grid gap-3 p-4 sm:grid-cols-2">
-        <MetricCard label="Status" value={live.status || 'n/a'} />
-        <MetricCard label="Storage" value={live.storage_mode || 'n/a'} />
-        <MetricCard label="Loaded" value={yesNo(live.loaded)} />
-        <MetricCard label="Active" value={yesNo(live.active)} />
-        <MetricCard label="Documents" value={formatNumber(live.document_count)} />
-        <MetricCard label="Archives" value={formatNumber(live.archive_count)} />
-        <MetricCard label="Pending" value={formatNumber(live.pending_write_count)} />
-        <MetricCard label="Queue Depth" value={formatNumber(live.write_queue_depth)} />
-      </div>
+      {live.db ? (
+        <dl className="system-catalog-details">
+          {details.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}
+        </dl>
+      ) : null}
       {live.last_error ? (
         <div className="border-t border-rose-100 bg-rose-50 px-4 py-3 text-xs text-rose-800">
           <div className="font-semibold">Last Error</div>
-          <div className="mt-1 font-mono">{live.last_error}</div>
+          <div className="mt-1 font-mono [overflow-wrap:anywhere]">{live.last_error}</div>
         </div>
       ) : null}
       <div className="flex flex-wrap gap-2 border-t border-neutral/20 p-4">
@@ -286,15 +293,6 @@ function DbStatusCard({ row, status, onLoad, onSnapshot, onStats, onEvents }) {
         <button type="button" onClick={onEvents} disabled={!live.db} className="btn-secondary">View Events</button>
       </div>
     </section>
-  );
-}
-
-function MetricCard({ label, value }) {
-  return (
-    <div className="rounded-md border border-slate-200 bg-slate-50 p-3">
-      <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">{label}</div>
-      <div className="mt-1 break-words font-mono text-lg font-semibold text-slate-950">{value ?? 'n/a'}</div>
-    </div>
   );
 }
 

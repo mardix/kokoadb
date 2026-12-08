@@ -10,8 +10,8 @@ use crate::{
         reaper::ReaperStats,
         s3_wal::{
             ArtifactDownloadUrl, CompactWalResult, DbSnapshotsList, ImportUploadUrl,
-            RemoteSyncReport, ReplicationFlushReport, S3WalEngine, SyncDbResult, SyncStatus,
-            VerifyDbResult,
+            RemoteSyncReport, ReplicationFlushReport, S3StorageInfo, S3WalEngine, SyncDbResult,
+            SyncStatus, VerifyDbResult,
         },
     },
 };
@@ -24,7 +24,17 @@ pub struct DeleteDbStorageResult {
 
 pub struct MultiDbManager {
     backend: StorageBackend,
+    data_dir: String,
     max_active_dbs: usize,
+}
+
+#[derive(serde::Serialize)]
+pub struct StorageInfo {
+    pub mode: StorageMode,
+    pub local_data_dir: String,
+    pub local_size_bytes: Option<u64>,
+    pub local_size_error: Option<String>,
+    pub s3: Option<S3StorageInfo>,
 }
 
 enum StorageBackend {
@@ -33,10 +43,15 @@ enum StorageBackend {
 }
 
 impl MultiDbManager {
-    pub fn new(cfg: StorageConfig, fts_enabled: bool, max_active_dbs: usize) -> Self {
+    pub fn new(cfg: StorageConfig, fts_default_enabled: bool, max_active_dbs: usize) -> Self {
+        let data_dir = cfg.data_dir.clone();
         let backend = match cfg.mode {
             StorageMode::Local => {
-                StorageBackend::Local(LocalEngine::new(cfg.data_dir, fts_enabled, max_active_dbs))
+                StorageBackend::Local(LocalEngine::new(
+                    cfg.data_dir,
+                    fts_default_enabled,
+                    max_active_dbs,
+                ))
             }
             StorageMode::S3 => {
                 let s3_cfg = cfg.s3.unwrap_or_else(|| crate::config::S3Config {
@@ -62,7 +77,7 @@ impl MultiDbManager {
                 StorageBackend::S3(S3WalEngine::new(
                     cfg.data_dir,
                     s3_cfg,
-                    fts_enabled,
+                    fts_default_enabled,
                     max_active_dbs,
                 ))
             }
@@ -70,7 +85,34 @@ impl MultiDbManager {
 
         Self {
             backend,
+            data_dir,
             max_active_dbs: max_active_dbs.max(1),
+        }
+    }
+
+    pub async fn storage_info(&self) -> StorageInfo {
+        let (mode, s3) = match &self.backend {
+            StorageBackend::Local(_) => (StorageMode::Local, None),
+            StorageBackend::S3(engine) => (StorageMode::S3, Some(engine.storage_info())),
+        };
+        let root = std::path::Path::new(&self.data_dir);
+        let path = if root.is_absolute() {
+            root.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(root))
+                .unwrap_or_else(|_| root.to_path_buf())
+        };
+        let (size, error) = match super::db_path::local_directory_size(&path).await {
+            Ok(size) => (Some(size), None),
+            Err(err) => (None, Some(err.to_string())),
+        };
+        StorageInfo {
+            mode,
+            local_data_dir: path.to_string_lossy().into_owned(),
+            local_size_bytes: size,
+            local_size_error: error,
+            s3,
         }
     }
 
@@ -429,9 +471,23 @@ impl MultiDbManager {
     }
 
     pub async fn list_all_db_paths(&self) -> AppResult<Vec<String>> {
+        Ok(self
+            .list_all_db_locations()
+            .await?
+            .into_iter()
+            .map(|(db, _)| db)
+            .collect())
+    }
+
+    pub async fn list_all_db_locations(&self) -> AppResult<Vec<(String, bool)>> {
         match &self.backend {
-            StorageBackend::S3(engine) => engine.list_all_db_paths().await,
-            StorageBackend::Local(engine) => engine.list_all_db_paths().await,
+            StorageBackend::S3(engine) => engine.list_all_db_locations().await,
+            StorageBackend::Local(engine) => Ok(engine
+                .list_all_db_paths()
+                .await?
+                .into_iter()
+                .map(|db| (db, false))
+                .collect()),
         }
     }
 

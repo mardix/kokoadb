@@ -1,16 +1,16 @@
-# Kokoadb
+# KDB
 
-**Kokoadb** is a fast and lightweight data platform built in Rust on LibSQL/SQLite. It runs locally, in Docker, or with S3-backed storage, and it's exposed as a single RPC-style HTTP endpoint: JSON in, JSON out.
+**KDB** is a fast, lightweight data platform built in Rust on LibSQL/SQLite. It runs locally, in Docker, or on S3-backed storage. You talk to it through **one JSON-over-HTTP RPC endpoint**; an optional read-only PostgreSQL wire listener lets SQL clients such as DBeaver and `psql` browse your tables.
 
 One consistent JSON API, seven capabilities:
 
-| | |
+| Capability | What you get |
 |---|---|
 | **Data** | Schemaless JSON in namespaces. Filters, joins, aggregation, projection, TTL, soft delete, and transactions. |
-| **Identity** | User records, provider links, statuses, and token hashes. Your app authenticates; Kokoadb stores the state. |
+| **Identity** | User records, provider links, statuses, and token hashes. Your app authenticates; KDB stores the state. |
 | **Files** | Metadata registry for objects stored elsewhere: ownership, location, hashes, expiry, deletion state. |
 | **Search** | Full-text search (FTS5) over live documents, with background indexing. |
-| **SQL** | Parameterized SQL against your own tables in the same database, plus table and schema discovery. Uses SQLite |
+| **SQL** | Parameterized SQLite queries and user-created tables over HTTP, plus the optional read-only PostgreSQL wire listener. |
 | **Metrics** | Event ingest with bucketed, grouped aggregation over rolling and calendar ranges. |
 | **Admin** | Backups, snapshots, S3 sync, JSONL import/export, background jobs, and a built-in Admin UI. |
 
@@ -18,12 +18,19 @@ One consistent JSON API, seven capabilities:
 curl -X POST http://localhost:6543/_/kdb/gateway \
   -H 'content-type: application/json' \
   -H 'x-access-key: your-key' \
-  -d '{"db":"myapp/main","operation":"insert","namespace":"users","payload":{"data":{"name":"Ada"}}}'
+  -d '{
+    "db": "myapp/main",
+    "operation": "insert",
+    "namespace": "users",
+    "payload": {
+      "data": {"name": "Ada"}
+    }
+  }'
 ```
 
 That single request creates the database, creates the namespace, and stores the document.
 
----
+**How to read this guide:** start with [Quickstart](#quickstart) and [Core concepts](#core-concepts), skim [The API](#endpoints-and-authentication) contract, then jump to the store you need. The [Operation index](#operation-index) maps every task to its operation, and the [Payload property reference](#payload-property-reference) lists every reusable `payload` key.
 
 ## Table of contents
 
@@ -33,53 +40,42 @@ That single request creates the database, creates the namespace, and stores the 
 - [Scope and boundaries](#scope-and-boundaries)
 
 **The API**
-- [Endpoints and authentication](#endpoints-and-authentication)
+- [Endpoints and authentication](#endpoints-and-authentication) — [Authentication modes](#authentication-modes), [Credentials](#credentials)
 - [Request and response contract](#request-and-response-contract)
 - [Errors](#errors)
 - [Pagination](#pagination)
 - [Read caching](#read-caching)
-- [Payload property reference](#payload-property-reference)
 - [Operation index](#operation-index)
 
-**Datastore**
-- [Document operations](#document-operations) — `insert`, `update`, `upsert`, `delete`, `count`, `query`, `multi_query`, `aggregate`, `set_ttl`, `transaction`
-- [Filter operators](#filter-operators)
-- [Sorting](#sorting)
-- [Projection](#projection)
-- [Lookup operators (joins)](#lookup-operators)
-- [Compute operators](#compute-operators)
-- [Generator operators](#generator-operators)
-- [Mutation operators](#mutation-operators)
-- [Positional array updates](#positional-array-updates)
-- [Document lifecycle transitions](#document-lifecycle-transitions)
+**Working with data**
+- [Documents](#documents) — [Shared write behavior](#shared-write-behavior), [`insert`](#insert), [`query`](#query), [`update`](#update), [`upsert`](#upsert), [`delete`](#delete), [`count`](#count), [`aggregate`](#aggregate), [`multi_query`](#multi_query), [`transaction`](#transaction), [`set_ttl`](#set_ttl)
+- [Query language](#query-language) — [Filter operators](#filter-operators), [Sorting](#sorting), [Projection](#projection), [Compute operators](#compute-operators)
+- [Lookup operators](#lookup-operators)
+- [Write operators](#write-operators) — [Mutation operators](#mutation-operators), [Positional array updates](#positional-array-updates), [Generator operators](#generator-operators)
+- [Document lifecycle transitions](#document-lifecycle-transitions) — [Shape](#shape), [Attach to an insert](#attach-to-an-insert), [Attach multiple transitions to an update](#attach-multiple-transitions-to-an-update), [`schedule_transition`](#schedule_transition), [`get_transition` and `list_transitions`](#get_transition-and-list_transitions), [`cancel_transition` and `retry_transition`](#cancel_transition-and-retry_transition), [Statuses](#statuses), [Execution rules](#execution-rules)
+- [Search and indexes](#search-and-indexes) — [Full-text search](#full-text-search), [Manual indexes](#manual-indexes)
 
 **Product stores**
-- [Identity store](#identity-store)
-- [File catalog](#file-catalog)
-- [Metrics events](#metrics-events)
-- [Search & Indexes](#full-text-search)
-- [SQL operations](#sql-operations)
+- [Identity store](#identity-store) — [`user_create`](#user_create), [`user_get`](#user_get), [`user_get_details`](#user_get_details), [`user_update`](#user_update), [`user_update_password`](#user_update_password), [`user_query`](#user_query), [`user_link_provider`](#user_link_provider), [`user_unlink_provider`](#user_unlink_provider), [`user_update_status`](#user_update_status), [`user_create_token`](#user_create_token), [`user_get_token`](#user_get_token), [`user_consume_token`](#user_consume_token), [`user_revoke_token`](#user_revoke_token), [`user_delete`](#user_delete)
+- [File catalog](#file-catalog) — [`file_create`](#file_create), [`file_get`](#file_get), [`file_query`](#file_query), [`file_update`](#file_update), [`file_delete`](#file_delete)
+- [Metrics](#metrics) — [`metrics_ingest`](#metrics_ingest), [`metrics_query`](#metrics_query), [`metrics_catalog`](#metrics_catalog)
+- [SQL operations](#sql-operations) — [`sql_execute`](#sql_execute), [`sql_list_tables`](#sql_list_tables), [`sql_get_table_schema`](#sql_get_table_schema), [PostgreSQL wire protocol](#postgresql-wire-protocol)
 
 **Operations and administration**
-- [Namespace lifecycle](#namespace-lifecycle)
-- [Database operations](#database-operations)
+- [Import, export, and jobs](#import-export-and-jobs) — [`import_jsonl`](#import_jsonl), [Browser upload to S3](#browser-upload-to-s3), [`export_jsonl`](#export_jsonl), [Presigned downloads](#presigned-downloads), [Job control](#job-control)
+- [Namespace management](#namespace-management) — [`list_namespaces`](#list_namespaces), [`get_namespace_stats`](#get_namespace_stats), [`get_data_count`](#get_data_count), [`recompute_stats`](#recompute_stats), [`drop_namespace`](#drop_namespace), [`restore_archive`](#restore_archive), [`purge_archive`](#purge_archive), [`change_namespace`](#change_namespace), [`rename_namespace`](#rename_namespace)
+- [Database management](#database-management) — [`create_db`](#create_db), [`db_exists`](#db_exists), [`clone_db`](#clone_db), [`delete_db`](#delete_db), [Backups](#backups), [S3 replication and snapshots](#s3-replication-and-snapshots), [`vacuum_db` and `reap_db`](#vacuum_db-and-reap_db)
+- [System and monitoring](#system-and-monitoring) — [Instance inventory](#instance-inventory), [Instance storage](#instance-storage), [System catalog](#system-catalog), [Runtime statistics](#runtime-statistics), [Per-database statistics](#per-database-statistics)
 
-- [System and monitoring](#system-and-monitoring)
-
-
-**Import, export, jobs**
-- [`import_jsonl`](#import_jsonl)
-- [Browser upload to S3](#browser-upload-to-s3)
-- [`export_jsonl`](#export_jsonl)
-- [Presigned downloads](#presigned-downloads)
-- [Job control](#job-control)
-
-
-**Running it**
+**Running KDB**
 - [Configuration](#configuration)
 - [Deployment](#deployment)
-- [Cookbook](#cookbook)
+- [Cookbook](#cookbook) — [Documents](#documents-1), [Shorthand aliases](#shorthand-aliases), [Lifecycle and archive](#lifecycle-and-archive), [Stats, indexes, FTS](#stats-indexes-fts), [Database operations](#database-operations), [Import, export, jobs, SQL](#import-export-jobs-sql), [Product stores](#product-stores-1)
 - [Behavior notes and limits](#behavior-notes-and-limits)
+
+**Reference**
+- [Payload property reference](#payload-property-reference)
+- [License](#license)
 
 ---
 
@@ -129,14 +125,16 @@ curl -X POST http://localhost:6543/_/kdb/gateway \
     "count": 1,
     "inserted_count": 1,
     "skipped_count": 0,
-    "items": [{
-      "_id": "7835cb6159234c49955326a93adade8f",
-      "email": "ada@example.com",
-      "name": "Ada",
-      "status": "active",
-      "_created_at": "2026-08-07T12:00:00.000Z",
-      "_modified_at": "2026-08-07T12:00:00.000Z"
-    }]
+    "items": [
+      {
+        "_id": "7835cb6159234c49955326a93adade8f",
+        "email": "ada@example.com",
+        "name": "Ada",
+        "status": "active",
+        "_created_at": "2026-08-07T12:00:00.000Z",
+        "_modified_at": "2026-08-07T12:00:00.000Z"
+      }
+    ]
   },
   "committed": true,
   "is_async_ack": false
@@ -241,7 +239,7 @@ Set your client timeout slightly above `KOKOADB_OPERATION_TIMEOUT_MS` (default `
 
 Visit `http://localhost:6543/_/kdb/admin/`. When authentication is enabled, the browser prompts for HTTP Basic credentials:
 
-- **Username:** `kongodb`
+- **Username:** `kokoadb` (the legacy `kongodb` is also accepted)
 - **Password:** your `KOKOADB_ACCESS_KEY`
 
 > **Use HTTPS outside localhost.** HTTP Basic credentials are only transport-safe behind TLS. Put a reverse proxy in front before exposing `/admin/` or `/doc` publicly.
@@ -261,7 +259,7 @@ There are no REST resources. Every operation is a `POST` to `/gateway` with the 
   "db": "myapp/main",
   "operation": "query",
   "namespace": "users",
-  "payload": { "filter": {"status": "active"} }
+  "payload": {"filter": {"status": "active"}}
 }
 ```
 
@@ -276,7 +274,7 @@ One client function, one auth header, one error shape.
 
 ### Databases
 
-`db` is a **path**, not a name: `myapp/main`, `tenant_42/analytics`, `test/db02.main`. Kokoadb maps it to a SQLite file under `KOKOADB_DATA_DIR`, or to an S3 prefix in `s3` mode.
+`db` is a **path**, not a name: `myapp/main`, `tenant_42/analytics`, `test/db02.main`. KDB maps it to a SQLite file under `KOKOADB_DATA_DIR`, or to an S3 prefix in `s3` mode.
 
 - **Databases are cheap.** A database per tenant is a normal design. `KOKOADB_MAX_ACTIVE_DBS` (default `100`) caps how many stay *open*; beyond that, least-recently-used connections are evicted and reopened on demand.
 - **Nothing crosses a database.** Lookups, transactions, and `multi_query` all operate within the single `db` named in the outer request. There are no cross-file joins.
@@ -298,7 +296,7 @@ When you supply a namespace on an ID-targeted operation it becomes a **strict ow
 
 ### Documents and reserved fields
 
-A document is any JSON object. Kokoadb adds a small set of reserved fields:
+A document is any JSON object. KDB adds a small set of reserved fields:
 
 | Field | Meaning | Storage |
 |---|---|---|
@@ -328,14 +326,14 @@ The default comes from `KOKOADB_WRITE_MODE` (`committed`, `accepted`, or `direct
 
 What comes back differs by shape:
 
-- **Accepted `insert` and explicit-ID `update`** return the prepared documents immediately — Kokoadb already knows exactly what it will write.
+- **Accepted `insert` and explicit-ID `update`** return the prepared documents immediately — KDB already knows exactly what it will write.
 - **Accepted filter-based mutations** return only an acknowledgment, because the write worker resolves targets later.
 
 **Reads see pending writes.** An exact `_id` / `_id.$in` query overlays queued accepted writes by default, so read-after-write behaves as expected. Set `force_db: true` when you need durable-only SQLite state.
 
 ### Soft delete and the archive
 
-`delete` is recoverable by default. Kokoadb copies each matched document into `__kdb_archive` — preserving original timestamps and namespace — assigns one `_txn_id` to the whole operation, then removes it from the live table.
+`delete` is recoverable by default. KDB copies each matched document into `__kdb_archive` — preserving original timestamps and namespace — assigns one `_txn_id` to the whole operation, then removes it from the live table.
 
 ```
 live table ──delete──▶ __kdb_archive ──restore_archive──▶ live table
@@ -367,7 +365,7 @@ Long work never blocks the gateway. `import_jsonl`, `export_jsonl`, `create_back
 
 ### Reserved names
 
-Kokoadb owns two prefixes inside every database:
+KDB owns two prefixes inside every database:
 
 - `__kdb_*` — internal tables (`__kdb_archive`, `__kdb_jobs`, `__kdb_identity_users`, `__kdb_files`, `__kdb_metrics_catalog`, …)
 - `sqlite_*` — SQLite internals
@@ -378,12 +376,12 @@ Kokoadb owns two prefixes inside every database:
 
 ## Scope and boundaries
 
-Kokoadb deliberately stops short in four places. Knowing where saves time later.
+KDB deliberately stops short in four places. Knowing where saves time later.
 
-- **Authentication.** The Identity store holds users, providers, statuses, and token hashes. It never verifies a password, validates an OAuth token, issues a session, or enforces permissions. The application does all of that and calls Kokoadb to record the result.
+- **Authentication.** The Identity store holds users, providers, statuses, and token hashes. It never verifies a password, validates an OAuth token, issues a session, or enforces permissions. The application does all of that and calls KDB to record the result.
 - **File bytes.** The File catalog tracks metadata about objects stored elsewhere. It never uploads, downloads, moves, or deletes actual files.
 - **Concurrent writers.** Per-database write coordinators serialize mutations, and writer leases apply in both S3 topologies. S3 mode provides durability, snapshots, and recovery rather than multi-master writes.
-- **Horizontal scale.** Kokoadb runs on one node. It handles a large single-machine workload well and does not shard across machines.
+- **Horizontal scale.** KDB runs on one node. It handles a large single-machine workload well and does not shard across machines.
 
 ---
 
@@ -413,7 +411,7 @@ An invalid value fails startup rather than falling back silently.
 | Client | Mechanism |
 |---|---|
 | API clients | `X-Access-Key: <key>` header |
-| Browser (`/doc`, `/admin/`) | HTTP Basic — username `kongodb`, password = `KOKOADB_ACCESS_KEY` |
+| Browser (`/doc`, `/admin/`) | HTTP Basic — username `kokoadb`, password = `KOKOADB_ACCESS_KEY` |
 
 Production:
 
@@ -442,9 +440,7 @@ KOKOADB_ACCESS_KEY=
   "db": "myapp/something/main",
   "operation": "query",
   "namespace": "users",
-  "payload": {
-    "filter": {"status": "active"}
-  }
+  "payload": {"filter": {"status": "active"}}
 }
 ```
 
@@ -495,7 +491,7 @@ Hidden by default. It appears when:
 
 ### Datetime values
 
-- All Kokoadb system timestamps are UTC.
+- All KDB system timestamps are UTC.
 - Accepted input format for system timestamp fields is RFC3339/ISO-8601 with timezone: `2025-12-24T23:39:26Z`, `2025-12-24T23:39:26.873397+00:00`.
 - Where `_created_at` is allowed as input and `_modified_at` is omitted, `_modified_at` is set to `_created_at`.
 - Metrics query date fields (`start` and `end`) also accept plain `YYYY-MM-DD`.
@@ -633,179 +629,6 @@ Lookups have their own request-local cache — see [`cache_lookup`](#cache_looku
 
 ---
 
-## Payload property reference
-
-Every reusable `payload` key. Operation sections remain authoritative where a field has specialized behavior.
-
-### Selection and scope
-
-| Field | Type | Description |
-|---|---|---|
-| `id` | string | Single document id selector. |
-| `ids` | string[] | Multi-id selector. |
-| `filter` | object | Filter expression built from [Filter operators](#filter-operators). |
-| `scope` | string | `namespace` (default) or `all`. |
-| `_user_id` | string | Document-table user reference column, stored outside `data`. |
-| `search` | string | FTS text for `query` (alias `q`); switches the query to live-document FTS5. |
-
-### Write payloads
-
-| Field | Type | Description |
-|---|---|---|
-| `data` | object \| array | Main operation data payload. |
-| `insert_data` | object | Upsert / insert-if-absent insert payload. |
-| `update_data` | object | Upsert update payload. |
-| `metadata` | object | Hidden `_metadata` object (documents) or app metadata (files). |
-| `user_id` | string | Identity user selector, or the new document owner for a single explicit-ID `update`. |
-| `max_docs` | int | Write cap: `-1` all, `0` no-op, `1+` cap. |
-| `dry_run` | bool | Simulation mode; no write. |
-| `commit` | bool | Per-request ack override: `true` committed, `false` accepted. |
-| `replace` | bool | Fully replace one explicit-ID document. |
-| `array_filters` | object | Named conditions for [positional array updates](#positional-array-updates). |
-| `allow_system_timestamps` | bool | Allow `_created_at` / `_modified_at` in input where supported. |
-| `unique_fields` | string[] | Insert-family soft uniqueness paths (dot notation). |
-| `on_conflict` | string | Conflict policy; values differ per operation. |
-| `lifecycle` | object \| object[] | Named scheduled conditional transitions. |
-
-### Read shaping
-
-| Field | Type | Description |
-|---|---|---|
-| `sort` | object \| string | Sort definition. |
-| `fields` | string[] | Include projection paths. |
-| `exclude_fields` | string[] | Exclude projection paths. `_id`, `_user_id`, and an included `_namespace` are always kept. |
-| `limit` / `offset` | int | Offset pagination. |
-| `page` / `per_page` | int | Page pagination (used when `limit`/`offset` are absent). |
-| `include_namespace` | bool | Include `_namespace` (alias `include_name`). |
-| `include_metadata` | bool | Include the hidden `_metadata` object. Hidden by default. |
-| `include_archive` | bool | Read live + archived. |
-| `archive_only` | bool | Read archived only. |
-| `explain` | bool | Return generated WHERE SQL, bind count, and source instead of documents. |
-| `cache` | bool \| int | Read cache policy. |
-| `force_db` | bool | For exact `_id`/`_id.$in` reads, bypass the pending accepted-write overlay. |
-| `compute` | object | [Compute operators](#compute-operators) spec. |
-| `lookups` | object | [Lookup](#lookup-operators) map. |
-| `lookup_depth_override` | int | Per-request lookup depth override. |
-| `attach_users` | bool | Side-load Identity users referenced by `_user_id`. |
-| `attach_user_fields` | string[] | Fields for attached users. Defaults to `id`, `first_name`, `last_name`, `profile_photo`; supports nested `data.*`. |
-| `group_by` | string \| array | Metrics grouping. **Reserved and unimplemented in `aggregate`.** |
-
-### TTL, archive, lifecycle
-
-| Field | Type | Description |
-|---|---|---|
-| `ttl_seconds` | int | TTL seconds. `0` clears an existing TTL. |
-| `expiry_behavior` | string | `archive` (default) or `delete`. |
-| `purge` | bool | Hard-delete flag for delete/drop operations. |
-| `txn_id` | string | Archive transaction selector (maps to `_txn_id`). |
-| `transition_id` | string | Durable lifecycle transition selector. |
-| `document_id` | string | Lifecycle document selector; `id` also accepted. |
-| `at` | string | Lifecycle execution time (RFC3339 UTC). Mutually exclusive with `after_seconds`. |
-| `after_seconds` | int | Positive lifecycle delay, resolved when the scheduling write commits. |
-| `when` | object | Filter condition evaluated against the document at execution time. |
-| `update` | object | Lifecycle patch or mutation operators applied when the condition matches. |
-| `name` | string | Transition name, scoped to the document. |
-| `execute_at_from` / `execute_at_to` | string | Inclusive RFC3339 bounds for `list_transitions`. |
-
-### Batch operations
-
-| Field | Type | Description |
-|---|---|---|
-| `operations` | array | Child envelopes for `multi_query` and `transaction`. |
-| `alias` | string | Required unique child result name in `multi_query`; optional in `transaction`; also a metrics result alias. |
-| `on_error` | string | `fail` (default) or `continue`. |
-
-### Import and export
-
-| Field | Type | Description |
-|---|---|---|
-| `source_path` | string | Local path or `s3://bucket/key` for `import_jsonl`. |
-| `source_hash` | string | Source identity for import dedupe/validation. |
-| `target_path` | string | Target path or prefix for `export_jsonl`. |
-| `compress` | bool | Export compression toggle (default `true`). |
-| `batch_size` | int | Import batch size. |
-| `ignore_input_id` | bool | Import: drop incoming `_id`/`id`. `_key` remains ordinary data. |
-| `include_system_timestamps` | bool | Export toggle for system timestamps. |
-| `drop_keys` | string[] | Import-time field paths to remove. |
-| `resumable` | bool | Import job resumable flag. |
-| `expires_in` | int | Presigned URL lifetime (seconds); also an identity token offset. |
-| `type` | string | Artifact type for `create_download_url`: `export`, `backup`, `snapshot`. |
-
-### Jobs
-
-| Field | Type | Description |
-|---|---|---|
-| `job_id` | string | Job selector. |
-| `job_type` | string | Optional job type filter/hint. |
-| `status` | string | Status filter for `list_jobs`; also an identity/file status value. |
-
-### Database administration
-
-| Field | Type | Description |
-|---|---|---|
-| `from_namespace` / `to_namespace` | string | Source/target for `change_namespace` and `rename_namespace`. |
-| `to_db_path` | string | Target for `clone_db`. |
-| `backup_db_path` | string | Backup/restore path. |
-| `backup_id` / `backup_tag` / `backup_at` | string | Backup selectors (`backup_at` is RFC3339 UTC). |
-| `latest` | bool | Restore/download selector: latest artifact. |
-| `snapshot_id` | string | Snapshot selector. |
-| `retain_segments` | int | WAL compaction retain count. |
-| `index_name` / `index_path` | string | Index name / JSON path. |
-| `enable` | bool | FTS flag for `enable_fts_index`. |
-| `sql` | string | Statement for `sql_execute`. |
-| `params` | array | Positional bind parameters for `sql_execute`. |
-| `table` | string | Table name for `sql_get_table_schema`. |
-
-`delete_db` and `purge_system_db` accept no payload options. Database deletion always creates its own archive-tagged backup target.
-
-### Metrics
-
-| Field | Type | Description |
-|---|---|---|
-| `event` / `events` | string / array | Event selector, or events to ingest. |
-| `metrics` | array | Metric definitions. |
-| `batch` | array | Multiple metrics queries in one request. |
-| `start` / `end` | string | Query bounds (RFC3339 or `YYYY-MM-DD`). |
-| `range` | string | Relative window, e.g. `24h`, `7d`, `last_month`. |
-| `interval` | string | Bucket: `minute`, `hour`, `day`, `week`, `month`, `year`. |
-| `label` | string | Result label; supports templates like `{{start YYYY-MM-DD}}`. |
-| `bucket_label` | string | Item bucket label template, e.g. `{{bucket HH:mm}}`. |
-
-### Identity
-
-| Field | Type | Description |
-|---|---|---|
-| `email`, `username`, `phone` | string | User selectors / attributes. |
-| `users` | object[] | Batch `user_create` items; exclusive with single-user payload fields. Maximum set by `KOKOADB_IDENTITY_CREATE_MAX_BATCH` (default 500). |
-| `first_name`, `last_name`, `profile_photo` | string | First-class profile columns. |
-| `provider` / `provider_user_id` | string | External provider name and stable external id. |
-| `password_hash` / `password_algo` | string | App-generated hash and algorithm label. Kokoadb never stores raw passwords. |
-| `include_credentials` | bool | `user_get` only. Default `false`; when true, adds `password_hash` and `password_algo` to the returned user item for backend verification. |
-| `requires_password_change` | bool | Account signal for the app. Defaults to `false` on create. |
-| `token_hash` / `token_id` | string | App-generated token hash; internal token selector. |
-| `kind` | string | Token kind, e.g. `password_reset`, `email_verify`, `api_key`. |
-| `allow_multi` | bool | Token option. Default `false` revokes active same-kind tokens. |
-| `expires_at` / `expires_in` | string / int | Token expiration datetime or offset in seconds. |
-| `status_reason` | string | Status reason. |
-| `status_expires_at` / `status_expires_in` | string / int | Scheduled status transition time or offset. |
-| `status_next` / `status_next_reason` | string | Status to apply on expiration, and its reason. |
-| `changed_by` | string | Actor/service marker for status changes. |
-
-### Files
-
-| Field | Type | Description |
-|---|---|---|
-| `bucket` | string | Bucket/group name; defaults to `default`. |
-| `storage_backend` | string | Backend marker, e.g. `local`, `s3`, `external`. |
-| `storage_path` | string | Object location managed by the application. |
-| `filename` / `content_type` | string | Display filename and MIME type. |
-| `size_bytes` | int | File size, provided by the application. |
-| `sha256` | string | Content checksum/fingerprint. |
-| `owner_type` / `owner_id` | string | Generic owner attachment, e.g. `user` + `u123`. |
-| `uploaded_at` | string | When the app/object store received the file. Defaults to server UTC now. |
-
----
-
 ## Operation index
 
 Find the operation by task; the reference follows in the same order.
@@ -939,6 +762,7 @@ Find the operation by task; the reference follows in the same order.
 | [`list_commands`](#instance-inventory) | None | Return public gateway command names. |
 | [`list_dbs`](#instance-inventory) | None | List databases currently loaded by this instance. |
 | [`list_all_dbs`](#instance-inventory) | None | Discover all known local and remote databases. |
+| [`system_get_storage_info`](#instance-storage) | None | Inspect local data usage and S3 storage settings for this instance. |
 | [`system_get_inventory`](#system-catalog) | None | Read cross-database inventory from `__kdb_system.db`. |
 | [`system_refresh_inventory`](#system-catalog) | None | Refresh inventory from local/S3 discovery. |
 | [`purge_system_db`](#system-catalog) | None | Delete and immediately rebuild the local system catalog. |
@@ -956,22 +780,22 @@ Find the operation by task; the reference follows in the same order.
 
 ---
 
-## Data 
+## Documents
 
-These are the primary API for storing and retrieving JSON. They all operate on the database named by top-level `db`. Unless an operation explicitly supports global scope, it also operates on one concrete `namespace`.
+The primary API for storing and retrieving JSON. Every operation targets the database named by top-level `db` and — unless it explicitly supports `scope: "all"` — one concrete `namespace`.
 
-**Operations:**
-
-1. `insert` creates documents without reading existing data.
-2. `update` changes documents that already exist.
-3. `upsert` chooses between update and insert using a filter.
-4. `count` returns only the number of matches.
-5. `query` returns documents, with FTS, pagination, projection, lookups, and per-row computation.
-6. `multi_query` runs several independent queries through one request.
-7. `aggregate` computes set-level values without returning documents.
-8. `delete` soft-deletes or permanently purges.
-9. `set_ttl` schedules or clears future expiration.
-10. `transaction` atomically applies multiple mutations.
+| Operation | Use it to |
+|---|---|
+| [`insert`](#insert) | Create documents without reading existing data. |
+| [`query`](#query) | Read documents with filters, FTS, pagination, projection, lookups, and per-row compute. |
+| [`update`](#update) | Change documents that already exist. Never inserts. |
+| [`upsert`](#upsert) | Update filter matches, or insert one document when none exist. |
+| [`delete`](#delete) | Soft-delete into the archive, or purge permanently. |
+| [`count`](#count) | Return only the number of matches. |
+| [`aggregate`](#aggregate) | Compute set-level values without returning documents. |
+| [`multi_query`](#multi_query) | Run several independent queries in one request. |
+| [`transaction`](#transaction) | Apply several mutations atomically. |
+| [`set_ttl`](#set_ttl) | Schedule or clear future expiration. |
 
 ### Shared write behavior
 
@@ -984,8 +808,6 @@ These are the primary API for storing and retrieving JSON. They all operate on t
 | `max_docs` | int | Operation-specific | `-1` all matches, `0` no documents changed, `1+` caps the mutation. |
 
 Committed responses include `committed: true` / `is_async_ack: false`. Accepted responses include `committed: false`, `is_async_ack: true`, `ack_mode: "accepted"`, `ack_status: "queued"`.
-
----
 
 ### `insert`
 
@@ -1012,7 +834,7 @@ Creates one or many new JSON documents in one namespace. Use it when the request
 | `commit` | bool | Runtime default | Committed or accepted acknowledgement. |
 | `dry_run` | bool | `false` | Reports how many documents would be inserted or skipped. |
 
-If `_id` is absent, Kokoadb generates a dashless UUIDv4. If supplied it must be a non-empty string. [Generator operators](#generator-operators) such as `@uuidv4` and `@now` are expanded before persistence.
+If `_id` is absent, KDB generates a dashless UUIDv4. If supplied it must be a non-empty string. [Generator operators](#generator-operators) such as `@uuidv4` and `@now` are expanded before persistence.
 
 #### Insert one
 
@@ -1021,9 +843,7 @@ If `_id` is absent, Kokoadb generates a dashless UUIDv4. If supplied it must be 
   "db": "myapp/main",
   "operation": "insert",
   "namespace": "users",
-  "payload": {
-    "data": {"email": "ada@example.com", "name": "Ada"}
-  }
+  "payload": {"data": {"email": "ada@example.com", "name": "Ada"}}
 }
 ```
 
@@ -1066,7 +886,7 @@ If `_id` is absent, Kokoadb generates a dashless UUIDv4. If supplied it must be 
 
 #### Insert with composite uniqueness
 
-Use this for idempotent creates keyed on an application value such as tenant + email. This is **not** a database constraint; Kokoadb checks the composite values within the target namespace during insertion.
+Use this for idempotent creates keyed on an application value such as tenant + email. This is **not** a database constraint; KDB checks the composite values within the target namespace during insertion.
 
 ```json
 {
@@ -1094,20 +914,207 @@ Use this for idempotent creates keyed on an application value such as tenant + e
     "count": 1,
     "inserted_count": 1,
     "skipped_count": 0,
-    "items": [{
-      "_id": "7835cb6159234c49955326a93adade8f",
-      "email": "ada@example.com",
-      "name": "Ada",
-      "_created_at": "2026-08-07T12:00:00.000Z",
-      "_modified_at": "2026-08-07T12:00:00.000Z"
-    }]
+    "items": [
+      {
+        "_id": "7835cb6159234c49955326a93adade8f",
+        "email": "ada@example.com",
+        "name": "Ada",
+        "_created_at": "2026-08-07T12:00:00.000Z",
+        "_modified_at": "2026-08-07T12:00:00.000Z"
+      }
+    ]
   },
   "committed": true,
   "is_async_ack": false
 }
 ```
 
----
+### `query`
+
+The general-purpose read operation. It replaces separate get/search endpoints: use an `_id` filter for direct retrieval and `payload.search` for full-text search.
+
+Reach for `query` when you need document bodies, pagination, sorting, field projection, nested lookups, per-row computed values, user attachments, archive reads, or FTS relevance.
+
+#### Namespace selection
+
+| Selector | Behavior |
+|---|---|
+| `namespace: "users"` | Reads one namespace. |
+| `namespace: ["users","admins"]` | Reads several; automatically includes `_namespace`. |
+| `namespace: "*"` | Reads all; automatically includes `_namespace`. |
+| `operation: "query::users"` | Shorthand for one namespace. |
+| `operation: "query::users,admins"` | Shorthand for several. |
+| `operation: "query::*"` | Shorthand for all. |
+
+#### Options
+
+| Property | Type | Default | Description |
+|---|---|---|---|
+| `filter` | object | `{}` | Filter expression. Use `_id`, `_id.$eq`, or `_id.$in` for direct id retrieval. |
+| `search` | string | — | Enables FTS5 over live documents. Alias `q`. |
+| `user_id` | string \| string[] \| operator object | — | Restricts by the document-table `_user_id` column. Arrays are `$in` shorthand. Supports `$eq`, `$ne`, `$in`, `$nin`, and `$exists`. |
+| `sort` | string \| object | `_created_at DESC` | Ordered fields. String form supports comma-separated `path ASC\|DESC`; missing direction means ascending. Dot paths supported. |
+| `limit` | int | `KOKOADB_QUERY_DEFAULT_LIMIT` | Page size for offset mode. |
+| `offset` | int | `0` | Zero-based row offset. |
+| `page` | int | `1` | One-based page number when offset mode is not used. |
+| `per_page` | int | Configured limit | Page size used with `page`. |
+| `fields` | string[] | All | Include only these paths. `_id`, `_user_id`, and an included `_namespace` are retained. |
+| `exclude_fields` | string[] | `[]` | Remove these paths after inclusion. Protected fields cannot be excluded. |
+| `include_namespace` | bool | Configured | Adds `_namespace`. Alias `include_name`. |
+| `include_metadata` | bool | `false` | Includes the hidden `_metadata` object. |
+| `include_archive` | bool | `false` | Reads live and archived. **Not available in FTS mode.** |
+| `archive_only` | bool | `false` | Reads archived only. **Not available in FTS mode.** |
+| `lookups` | object | — | Named lookup map for joining related documents. |
+| `lookup_depth_override` | int | Configured max | Overrides lookup depth when uncapped override is enabled. |
+| `compute` | object | — | Adds per-row computed fields after retrieval and lookups. |
+| `attach_users` | bool | `false` | Side-loads Identity users referenced by `_user_id`. |
+| `attach_user_fields` | string[] | `id`, `first_name`, `last_name`, `profile_photo` | Top-level or nested `data.*` fields for attachments. |
+| `force_db` | bool | `false` | For exact `_id`/`_id.$in` reads, bypasses accepted-write pending state. |
+| `explain` | bool | `false` | Returns generated WHERE SQL, bind count, and source instead of documents. |
+| `cache` | bool \| int | Configured | See [read caching](#read-caching). |
+
+#### Filter by document owner
+
+`user_id` is a request selector mapped to the physical `_user_id` document column. Returned documents continue to expose the value as `_user_id`. Keep this selector outside `filter`, because `filter` targets fields inside document JSON.
+
+```json
+{
+  "operation": "query",
+  "db": "myapp/main",
+  "namespace": "orders",
+  "payload": {
+    "user_id": ["user-1", "user-2"],
+    "filter": {"status": "active"}
+  }
+}
+```
+
+| Selector | Meaning |
+|---|---|
+| `"user-1"` | Equals one user. |
+| `["user-1","user-2"]` | Matches any listed user; shorthand for `$in`. |
+| `{"$eq":"user-1"}` | Equals one user explicitly. |
+| `{"$ne":"user-1"}` | Excludes one user and includes documents with no assigned user. |
+| `{"$in":["user-1","user-2"]}` | Matches any listed user. |
+| `{"$nin":["user-1","user-2"]}` | Excludes listed users and includes documents with no assigned user. |
+| `{"$exists":true}` | Matches documents with an assigned user. |
+| `{"$exists":false}` | Matches documents where `_user_id` is null. |
+
+Operator objects must contain exactly one operator. Empty strings, empty arrays, and non-string list elements are rejected. Repeated array values are deduplicated. The same selector works with `count`, `aggregate`, and FTS through `query.search`.
+
+#### Filter, sort, projection, pagination
+
+```json
+{
+  "db": "myapp/main",
+  "operation": "query",
+  "namespace": "users",
+  "payload": {
+    "filter": {"status": "active", "profile.age": {"$gte": 18}},
+    "sort": "profile.age desc, name asc",
+    "fields": ["_id", "name", "profile.age", "status"],
+    "exclude_fields": ["internal_notes"],
+    "page": 2,
+    "per_page": 25,
+    "cache": true
+  }
+}
+```
+
+#### Retrieve ids globally
+
+Exact-id reads overlay pending accepted inserts and explicit-ID updates by default. Set `force_db: true` when the caller must observe only durable SQLite state.
+
+```json
+{
+  "db": "myapp/main",
+  "operation": "query",
+  "namespace": "*",
+  "payload": {
+    "filter": {"_id": {"$in": ["u1", "u2", "u3"]}},
+    "force_db": false
+  }
+}
+```
+
+#### Full-text query
+
+FTS mode requires search access to be enabled and an FTS5 index to exist. New databases have both by default; for a database without an index, run `reindex_fts`. It searches **live documents only**. Default order is `_search_score ASC, _created_at DESC`; lower BM25 scores rank first.
+
+```json
+{
+  "db": "myapp/main",
+  "operation": "query",
+  "namespace": "articles",
+  "payload": {
+    "search": "sqlite AND json",
+    "filter": {"status": "published"},
+    "sort": "_search_score asc, _created_at desc",
+    "fields": ["_id", "title", "summary", "_search_score"],
+    "page": 1,
+    "per_page": 20
+  }
+}
+```
+
+`_search_score` may only be used as a sort path during FTS mode. Archive flags are rejected in FTS mode.
+
+Valid FTS5 expressions retain their phrase, prefix, and Boolean operators. If FTS5 rejects the syntax, KDB retries the input as a quoted phrase. Punctuation is still handled by the FTS tokenizer, so phrase matching is based on tokens.
+
+When `search` and `filter` are supplied together, a live document must both match the FTS expression and satisfy the filter, as well as any namespace or `user_id` scope. The example above counts and returns only published articles matching both terms. `total_items` counts the combined matches before pagination. BM25 scores use the full FTS index's statistics.
+
+Search can sort by live system columns even if they are hidden in the response. KDB uses the document ID to break sort ties. Reindexing replaces the index contents in one transaction.
+
+#### Query with user attachments
+
+```json
+{
+  "db": "myapp/main",
+  "operation": "query",
+  "namespace": "orders",
+  "payload": {
+    "filter": {"status": "paid"},
+    "attach_users": true,
+    "attach_user_fields": [
+      "id",
+      "first_name",
+      "last_name",
+      "profile_photo",
+      "data.display_name"
+    ]
+  }
+}
+```
+
+The response de-duplicates users into an attachment map:
+
+```json
+{
+  "status": "success",
+  "data": {
+    "count": 1,
+    "total_items": 1,
+    "items": [
+      {
+        "_id": "order1",
+        "_user_id": "f9c1b3a9e2a84f9aa0bdb88e8c12f001",
+        "status": "paid"
+      }
+    ],
+    "attachments": {
+      "users": {
+        "f9c1b3a9e2a84f9aa0bdb88e8c12f001": {
+          "id": "f9c1b3a9e2a84f9aa0bdb88e8c12f001",
+          "first_name": "Ada",
+          "last_name": "Lovelace",
+          "profile_photo": "s3://avatars/ada.png",
+          "data": {"display_name": "Ada"}
+        }
+      }
+    }
+  }
+}
+```
 
 ### `update`
 
@@ -1198,10 +1205,7 @@ The resulting document contains nested objects:
 
 ```json
 {
-  "profile": {
-    "preferences": {"theme": "dark"},
-    "flags": {"verified": true}
-  }
+  "profile": {"preferences": {"theme": "dark"}, "flags": {"verified": true}}
 }
 ```
 
@@ -1252,10 +1256,7 @@ This behavior is identical for committed and accepted writes, explicit update ar
   "payload": {
     "user_id": "identity-456",
     "metadata": {"migration": "legacy-v2"},
-    "data": {
-      "_id": "order-123",
-      "status": "processed"
-    }
+    "data": {"_id": "order-123", "status": "processed"}
   }
 }
 ```
@@ -1313,8 +1314,6 @@ The stored values become `2025-12-24T23:39:26.873Z` and `2026-09-05T18:30:00.000
 }
 ```
 
----
-
 ### `upsert`
 
 Updates documents matched by a non-empty filter, or inserts one document when no match exists. Use it for synchronization and natural-key writes.
@@ -1336,7 +1335,7 @@ Updates documents matched by a non-empty filter, or inserts one document when no
 | `commit` | bool | Runtime default | Accepted upserts return an acknowledgement rather than a prepared document. |
 | `dry_run` | bool | `false` | Reports whether the operation would update or insert. |
 
-A literal `filter._id` or `filter._id.$eq` string becomes the inserted `_id` when no match exists. For all other filters, Kokoadb generates a dashless UUIDv4. `_id` remains prohibited inside both data objects to prevent contradictory identity inputs.
+A literal `filter._id` or `filter._id.$eq` string becomes the inserted `_id` when no match exists. For all other filters, KDB generates a dashless UUIDv4. `_id` remains prohibited inside both data objects to prevent contradictory identity inputs.
 
 #### Update or insert by natural key
 
@@ -1352,10 +1351,7 @@ A literal `filter._id` or `filter._id.$eq` string becomes the inserted `_id` whe
       "name": "Ada",
       "login_count": 1
     },
-    "update_data": {
-      "last_seen": {"@now": true},
-      "login_count": {"$inc": 1}
-    },
+    "update_data": {"last_seen": {"@now": true}, "login_count": {"$inc": 1}},
     "max_docs": 1
   }
 }
@@ -1392,8 +1388,6 @@ With `max_docs: 0`, existing matches remain unchanged and `update_data` is optio
   }
 }
 ```
-
----
 
 ### `delete`
 
@@ -1440,10 +1434,7 @@ Exactly one is required.
   "db": "myapp/main",
   "operation": "delete",
   "namespace": "users",
-  "payload": {
-    "ids": ["u1", "u2"],
-    "ttl_seconds": 604800
-  }
+  "payload": {"ids": ["u1", "u2"], "ttl_seconds": 604800}
 }
 ```
 
@@ -1471,16 +1462,11 @@ Exactly one is required.
 {
   "db": "myapp/main",
   "operation": "delete",
-  "payload": {
-    "ids": ["temporary-1", "temporary-2"],
-    "purge": true
-  }
+  "payload": {"ids": ["temporary-1", "temporary-2"], "purge": true}
 }
 ```
 
 A successful soft delete returns `_txn_id`. Keep it — it is the handle for [`restore_archive`](#restore_archive) and [`purge_archive`](#purge_archive).
-
----
 
 ### `count`
 
@@ -1500,200 +1486,68 @@ Returns only the number of documents matched by namespace, filter, user scope, a
   "db": "myapp/main",
   "operation": "count",
   "namespace": "users",
-  "payload": {
-    "filter": {"status": "active"},
-    "cache": true
-  }
+  "payload": {"filter": {"status": "active"}, "cache": true}
 }
 ```
 
 ```json
-{ "status": "success", "data": {"count": 42} }
+{
+  "status": "success",
+  "data": {"count": 42}
+}
 ```
 
----
+### `aggregate`
 
-### `query`
-
-The general-purpose read operation. It replaces separate get/search endpoints: use an `_id` filter for direct retrieval and `payload.search` for full-text search.
-
-Reach for `query` when you need document bodies, pagination, sorting, field projection, nested lookups, per-row computed values, user attachments, archive reads, or FTS relevance.
-
-#### Namespace selection
-
-| Selector | Behavior |
-|---|---|
-| `namespace: "users"` | Reads one namespace. |
-| `namespace: ["users","admins"]` | Reads several; automatically includes `_namespace`. |
-| `namespace: "*"` | Reads all; automatically includes `_namespace`. |
-| `operation: "query::users"` | Shorthand for one namespace. |
-| `operation: "query::users,admins"` | Shorthand for several. |
-| `operation: "query::*"` | Shorthand for all. |
-
-#### Options
+Computes set-level values over all documents matched by a namespace and filter. Unlike `query.compute` — which computes a value per returned item — `aggregate` summarizes the whole matched set and returns no document list.
 
 | Property | Type | Default | Description |
 |---|---|---|---|
-| `filter` | object | `{}` | Filter expression. Use `_id`, `_id.$eq`, or `_id.$in` for direct id retrieval. |
-| `search` | string | — | Enables FTS5 over live documents. Alias `q`. |
-| `user_id` | string \| string[] \| operator object | — | Restricts by the document-table `_user_id` column. Arrays are `$in` shorthand. Supports `$eq`, `$ne`, `$in`, `$nin`, and `$exists`. |
-| `sort` | string \| object | `_created_at DESC` | Ordered fields. String form supports comma-separated `path ASC\|DESC`; missing direction means ascending. Dot paths supported. |
-| `limit` | int | `KOKOADB_QUERY_DEFAULT_LIMIT` | Page size for offset mode. |
-| `offset` | int | `0` | Zero-based row offset. |
-| `page` | int | `1` | One-based page number when offset mode is not used. |
-| `per_page` | int | Configured limit | Page size used with `page`. |
-| `fields` | string[] | All | Include only these paths. `_id`, `_user_id`, and an included `_namespace` are retained. |
-| `exclude_fields` | string[] | `[]` | Remove these paths after inclusion. Protected fields cannot be excluded. |
-| `include_namespace` | bool | Configured | Adds `_namespace`. Alias `include_name`. |
-| `include_metadata` | bool | `false` | Includes the hidden `_metadata` object. |
-| `include_archive` | bool | `false` | Reads live and archived. **Not available in FTS mode.** |
-| `archive_only` | bool | `false` | Reads archived only. **Not available in FTS mode.** |
-| `lookups` | object | — | Named lookup map for joining related documents. |
-| `lookup_depth_override` | int | Configured max | Overrides lookup depth when uncapped override is enabled. |
-| `compute` | object | — | Adds per-row computed fields after retrieval and lookups. |
-| `attach_users` | bool | `false` | Side-loads Identity users referenced by `_user_id`. |
-| `attach_user_fields` | string[] | `id`, `first_name`, `last_name`, `profile_photo` | Top-level or nested `data.*` fields for attachments. |
-| `force_db` | bool | `false` | For exact `_id`/`_id.$in` reads, bypasses accepted-write pending state. |
-| `explain` | bool | `false` | Returns generated WHERE SQL, bind count, and source instead of documents. |
-| `cache` | bool \| int | Configured | See [read caching](#read-caching). |
-
-#### Filter by document owner
-
-`user_id` is a request selector mapped to the physical `_user_id` document column. Returned documents continue to expose the value as `_user_id`. Keep this selector outside `filter`, because `filter` targets fields inside document JSON.
-
-```json
-{
-  "operation": "query",
-  "db": "myapp/main",
-  "namespace": "orders",
-  "payload": {
-    "user_id": ["user-1", "user-2"],
-    "filter": {"status": "active"}
-  }
-}
-```
-
-| Selector | Meaning |
-|---|---|
-| `"user-1"` | Equals one user. |
-| `["user-1","user-2"]` | Matches any listed user; shorthand for `$in`. |
-| `{"$eq":"user-1"}` | Equals one user explicitly. |
-| `{"$ne":"user-1"}` | Excludes one user and includes documents with no assigned user. |
-| `{"$in":["user-1","user-2"]}` | Matches any listed user. |
-| `{"$nin":["user-1","user-2"]}` | Excludes listed users and includes documents with no assigned user. |
-| `{"$exists":true}` | Matches documents with an assigned user. |
-| `{"$exists":false}` | Matches documents where `_user_id` is null. |
-
-Operator objects must contain exactly one operator. Empty strings, empty arrays, and non-string list elements are rejected. Repeated array values are deduplicated. The same selector works with `count`, `aggregate`, and FTS through `query.search`.
-
-#### Filter, sort, projection, pagination
+| `compute` | object | **Required** | Named aggregate expressions using `$count`, `$sum`, `$avg`, `$min`, `$max`, `$distinct`. |
+| `filter` | object | `{}` | Applied before aggregation. |
+| `user_id` | string \| string[] \| operator object | — | Restricts the aggregate set by document owner using the same selector forms as `query`. |
+| `scope` | string | `namespace` | One namespace, or `all` / `namespace: "*"`. |
+| `include_archive` | bool | `false` | Aggregates live and archived. |
+| `archive_only` | bool | `false` | Aggregates archived only. |
+| `cache` | bool \| int | Configured | Result caching. |
+| `group_by` | any | **Unsupported** | Reserved; requests currently fail when supplied. Use [`metrics_query`](#metrics_query) for grouped series. |
 
 ```json
 {
   "db": "myapp/main",
-  "operation": "query",
-  "namespace": "users",
-  "payload": {
-    "filter": {
-      "status": "active",
-      "profile.age": {"$gte": 18}
-    },
-    "sort": "profile.age desc, name asc",
-    "fields": ["_id", "name", "profile.age", "status"],
-    "exclude_fields": ["internal_notes"],
-    "page": 2,
-    "per_page": 25,
-    "cache": true
-  }
-}
-```
-
-#### Retrieve ids globally
-
-Exact-id reads overlay pending accepted inserts and explicit-ID updates by default. Set `force_db: true` when the caller must observe only durable SQLite state.
-
-```json
-{
-  "db": "myapp/main",
-  "operation": "query",
-  "namespace": "*",
-  "payload": {
-    "filter": {"_id": {"$in": ["u1", "u2", "u3"]}},
-    "force_db": false
-  }
-}
-```
-
-#### Full-text query
-
-FTS mode requires `enable_fts_index` to be true for the database and a populated index built by `reindex_fts`. It searches **live documents only**. Default order is `_search_score ASC, _created_at DESC`; lower BM25 scores rank first.
-
-```json
-{
-  "db": "myapp/main",
-  "operation": "query",
-  "namespace": "articles",
-  "payload": {
-    "search": "sqlite AND json",
-    "filter": {"status": "published"},
-    "sort": "_search_score asc, _created_at desc",
-    "fields": ["_id", "title", "summary", "_search_score"],
-    "page": 1,
-    "per_page": 20
-  }
-}
-```
-
-`_search_score` may only be used as a sort path during FTS mode. Archive flags are rejected in FTS mode.
-
-Valid FTS5 expressions retain their phrase, prefix, and Boolean operators. If FTS5 rejects the syntax, Kokoa retries the input as a quoted phrase. Punctuation is still handled by the FTS tokenizer, so phrase matching is based on tokens.
-
-When `search` and `filter` are supplied together, a live document must both match the FTS expression and satisfy the filter, as well as any namespace or `user_id` scope. The example above counts and returns only published articles matching both terms. `total_items` counts the combined matches before pagination. BM25 scores use the full FTS index's statistics.
-
-Search can sort by live system columns even if they are hidden in the response. Kokoa uses the document ID to break sort ties. Reindexing replaces the index contents in one transaction.
-
-#### Query with user attachments
-
-```json
-{
-  "db": "myapp/main",
-  "operation": "query",
+  "operation": "aggregate",
   "namespace": "orders",
   "payload": {
     "filter": {"status": "paid"},
-    "attach_users": true,
-    "attach_user_fields": ["id", "first_name", "last_name", "profile_photo", "data.display_name"]
+    "compute": {
+      "orders": {"$count": "*"},
+      "revenue": {"$sum": "total"},
+      "average_order": {"$avg": "total"},
+      "smallest_order": {"$min": "total"},
+      "largest_order": {"$max": "total"},
+      "currencies": {"$distinct": "currency"}
+    },
+    "cache": 60
   }
 }
 ```
-
-The response de-duplicates users into an attachment map:
 
 ```json
 {
   "status": "success",
   "data": {
-    "count": 1,
-    "total_items": 1,
-    "items": [
-      {"_id": "order1", "_user_id": "f9c1b3a9e2a84f9aa0bdb88e8c12f001", "status": "paid"}
-    ],
-    "attachments": {
-      "users": {
-        "f9c1b3a9e2a84f9aa0bdb88e8c12f001": {
-          "id": "f9c1b3a9e2a84f9aa0bdb88e8c12f001",
-          "first_name": "Ada",
-          "last_name": "Lovelace",
-          "profile_photo": "s3://avatars/ada.png",
-          "data": {"display_name": "Ada"}
-        }
-      }
+    "matched_count": 125,
+    "compute": {
+      "orders": 125,
+      "revenue": 18420.5,
+      "average_order": 147.364,
+      "smallest_order": 9.99,
+      "largest_order": 1250,
+      "currencies": ["USD", "CAD"]
     }
   }
 }
 ```
-
----
 
 ### `multi_query`
 
@@ -1767,12 +1621,20 @@ The namespace selector must be a property of the **child item**, not inside its 
       {
         "alias": "recent_users",
         "namespace": "users",
-        "payload": {"filter": {"status": "active"}, "sort": "_created_at desc", "limit": 10}
+        "payload": {
+          "filter": {"status": "active"},
+          "sort": "_created_at desc",
+          "limit": 10
+        }
       },
       {
         "alias": "matching_articles",
         "namespace": "articles",
-        "payload": {"search": "sqlite AND json", "fields": ["_id", "title", "_search_score"], "limit": 10}
+        "payload": {
+          "search": "sqlite AND json",
+          "fields": ["_id", "title", "_search_score"],
+          "limit": 10
+        }
       }
     ]
   }
@@ -1795,8 +1657,13 @@ Each successful child's `data` object is exactly what the equivalent standalone 
         "alias": "users",
         "status": "success",
         "data": {
-          "count": 1, "total_items": 12, "items": [],
-          "limit": 10, "offset": 0, "next_offset": 10, "prev_offset": null,
+          "count": 1,
+          "total_items": 12,
+          "items": [],
+          "limit": 10,
+          "offset": 0,
+          "next_offset": 10,
+          "prev_offset": null,
           "pagination": {}
         }
       },
@@ -1804,8 +1671,13 @@ Each successful child's `data` object is exactly what the equivalent standalone 
         "alias": "open_orders",
         "status": "success",
         "data": {
-          "count": 4, "total_items": 4, "items": [],
-          "limit": 25, "offset": 0, "next_offset": null, "prev_offset": null,
+          "count": 4,
+          "total_items": 4,
+          "items": [],
+          "limit": 25,
+          "offset": 0,
+          "next_offset": null,
+          "prev_offset": null,
           "pagination": {}
         }
       }
@@ -1824,7 +1696,11 @@ Each successful child's `data` object is exactly what the equivalent standalone 
     "on_error": "continue",
     "operations": [
       {"alias": "users", "namespace": "users", "payload": {"limit": 10}},
-      {"alias": "orders", "namespace": "orders", "payload": {"sort": "name sideways"}}
+      {
+        "alias": "orders",
+        "namespace": "orders",
+        "payload": {"sort": "name sideways"}
+      }
     ]
   }
 }
@@ -1842,7 +1718,10 @@ Each successful child's `data` object is exactly what the equivalent standalone 
       {
         "alias": "orders",
         "status": "error",
-        "error": {"code": "bad_request", "message": "sort direction must be ASC or DESC in string mode"}
+        "error": {
+          "code": "bad_request",
+          "message": "sort direction must be ASC or DESC in string mode"
+        }
       }
     ]
   }
@@ -1850,122 +1729,6 @@ Each successful child's `data` object is exactly what the equivalent standalone 
 ```
 
 `partial` appears only when `on_error: "continue"` captures at least one runtime failure. With the default `fail`, the first runtime error ends execution and uses the normal gateway error response. Structural validation always fails the whole request before execution.
-
----
-
-### `aggregate`
-
-Computes set-level values over all documents matched by a namespace and filter. Unlike `query.compute` — which computes a value per returned item — `aggregate` summarizes the whole matched set and returns no document list.
-
-| Property | Type | Default | Description |
-|---|---|---|---|
-| `compute` | object | **Required** | Named aggregate expressions using `$count`, `$sum`, `$avg`, `$min`, `$max`, `$distinct`. |
-| `filter` | object | `{}` | Applied before aggregation. |
-| `user_id` | string \| string[] \| operator object | — | Restricts the aggregate set by document owner using the same selector forms as `query`. |
-| `scope` | string | `namespace` | One namespace, or `all` / `namespace: "*"`. |
-| `include_archive` | bool | `false` | Aggregates live and archived. |
-| `archive_only` | bool | `false` | Aggregates archived only. |
-| `cache` | bool \| int | Configured | Result caching. |
-| `group_by` | any | **Unsupported** | Reserved; requests currently fail when supplied. Use [`metrics_query`](#metrics_query) for grouped series. |
-
-```json
-{
-  "db": "myapp/main",
-  "operation": "aggregate",
-  "namespace": "orders",
-  "payload": {
-    "filter": {"status": "paid"},
-    "compute": {
-      "orders": {"$count": "*"},
-      "revenue": {"$sum": "total"},
-      "average_order": {"$avg": "total"},
-      "smallest_order": {"$min": "total"},
-      "largest_order": {"$max": "total"},
-      "currencies": {"$distinct": "currency"}
-    },
-    "cache": 60
-  }
-}
-```
-
-```json
-{
-  "status": "success",
-  "data": {
-    "matched_count": 125,
-    "compute": {
-      "orders": 125,
-      "revenue": 18420.5,
-      "average_order": 147.364,
-      "smallest_order": 9.99,
-      "largest_order": 1250,
-      "currencies": ["USD", "CAD"]
-    }
-  }
-}
-```
-
----
-
-### `set_ttl`
-
-Schedules selected live documents for future expiration, or clears an existing expiration. Use it when retention is decided after insertion — expiring sessions, temporary exports, invitations, stale records.
-
-When a document reaches `_expires_at` the reaper applies `_expiry_behavior`: `archive` moves it to `__kdb_archive`; `delete` removes it permanently.
-
-> This is different from `delete.ttl_seconds`, which controls how long an **already soft-deleted archive row** is retained.
-
-| Property | Type | Default | Description |
-|---|---|---|---|
-| `ids` | string[] | Selector | Explicit ids. Namespace optional and strict when supplied. |
-| `filter` | object | Selector | Non-empty filter. Namespace required unless `scope: "all"`. |
-| `ttl_seconds` | int | **Required** | Positive seconds schedule expiration; `0` clears `_expires_at`. Negative values are rejected. |
-| `expiry_behavior` | string | Existing value | `archive` or `delete`. Omitted leaves each document unchanged. Unknown values normalize to `archive`. |
-| `max_docs` | int | All selected | Caps ids or filter matches. |
-| `scope` | string | `namespace` | `all` permits cross-namespace filter targeting. |
-| `commit` | bool | Runtime default | Committed or accepted acknowledgement. |
-| `dry_run` | bool | `false` | Reports selected rows without changing TTL. |
-
-`ids` and `filter` are mutually exclusive. Unlike `delete`, `set_ttl` does **not** accept singular `id` — use `ids: ["..."]`.
-
-```json
-{
-  "db": "myapp/main",
-  "operation": "set_ttl",
-  "namespace": "sessions",
-  "payload": {
-    "ids": ["session_1", "session_2"],
-    "ttl_seconds": 3600,
-    "expiry_behavior": "delete"
-  }
-}
-```
-
-```json
-{
-  "db": "myapp/main",
-  "operation": "set_ttl",
-  "namespace": "invitations",
-  "payload": {
-    "filter": {"status": "unused"},
-    "ttl_seconds": 86400,
-    "expiry_behavior": "archive",
-    "max_docs": 500
-  }
-}
-```
-
-Clear a TTL:
-
-```json
-{
-  "db": "myapp/main",
-  "operation": "set_ttl",
-  "payload": {"ids": ["session_1"], "ttl_seconds": 0}
-}
-```
-
----
 
 ### `transaction`
 
@@ -2065,7 +1828,13 @@ The child result identifies which branch ran:
     "matched_count": 1,
     "updated_count": 1,
     "inserted_count": 0,
-    "items": [{"_id": "7c93f1738dd9472280c56b04cef1209c", "email": "ada@example.com", "login_count": 2}]
+    "items": [
+      {
+        "_id": "7c93f1738dd9472280c56b04cef1209c",
+        "email": "ada@example.com",
+        "login_count": 2
+      }
+    ]
   }
 }
 ```
@@ -2083,13 +1852,21 @@ The child result identifies which branch ran:
     "failed": 0,
     "skipped_count": 1,
     "results": [
-      {"index": 0, "operation": "insert", "namespace": "users", "status": "success"},
+      {
+        "index": 0,
+        "operation": "insert",
+        "namespace": "users",
+        "status": "success"
+      },
       {
         "index": 1,
         "operation": "insert",
         "namespace": "users",
         "status": "skipped",
-        "reason": {"code": "unique_fields_conflict", "message": "insert skipped by on_conflict policy"}
+        "reason": {
+          "code": "unique_fields_conflict",
+          "message": "insert skipped by on_conflict policy"
+        }
       }
     ],
     "message": "transaction_committed"
@@ -2129,23 +1906,77 @@ Use `continue` only when successful children may commit independently of failed 
 
 The update fails because `data._id` is missing. Its savepoint rolls back, the insert commits, and the response reports `status: "partial"`, `succeeded: 1`, `failed: 1`. Structural errors — a missing child `operation`, an unsupported operation name, an empty batch, an invalid `on_error` — are rejected before the SQL transaction begins.
 
+### `set_ttl`
+
+Schedules selected live documents for future expiration, or clears an existing expiration. Use it when retention is decided after insertion — expiring sessions, temporary exports, invitations, stale records.
+
+When a document reaches `_expires_at` the reaper applies `_expiry_behavior`: `archive` moves it to `__kdb_archive`; `delete` removes it permanently.
+
+> This is different from `delete.ttl_seconds`, which controls how long an **already soft-deleted archive row** is retained.
+
+| Property | Type | Default | Description |
+|---|---|---|---|
+| `ids` | string[] | Selector | Explicit ids. Namespace optional and strict when supplied. |
+| `filter` | object | Selector | Non-empty filter. Namespace required unless `scope: "all"`. |
+| `ttl_seconds` | int | **Required** | Positive seconds schedule expiration; `0` clears `_expires_at`. Negative values are rejected. |
+| `expiry_behavior` | string | Existing value | `archive` or `delete`. Omitted leaves each document unchanged. Unknown values normalize to `archive`. |
+| `max_docs` | int | All selected | Caps ids or filter matches. |
+| `scope` | string | `namespace` | `all` permits cross-namespace filter targeting. |
+| `commit` | bool | Runtime default | Committed or accepted acknowledgement. |
+| `dry_run` | bool | `false` | Reports selected rows without changing TTL. |
+
+`ids` and `filter` are mutually exclusive. Unlike `delete`, `set_ttl` does **not** accept singular `id` — use `ids: ["..."]`.
+
+```json
+{
+  "db": "myapp/main",
+  "operation": "set_ttl",
+  "namespace": "sessions",
+  "payload": {
+    "ids": ["session_1", "session_2"],
+    "ttl_seconds": 3600,
+    "expiry_behavior": "delete"
+  }
+}
+```
+
+```json
+{
+  "db": "myapp/main",
+  "operation": "set_ttl",
+  "namespace": "invitations",
+  "payload": {
+    "filter": {"status": "unused"},
+    "ttl_seconds": 86400,
+    "expiry_behavior": "archive",
+    "max_docs": 500
+  }
+}
+```
+
+Clear a TTL:
+
+```json
+{
+  "db": "myapp/main",
+  "operation": "set_ttl",
+  "payload": {"ids": ["session_1"], "ttl_seconds": 0}
+}
+```
+
 ---
 
-### Operators
+## Query language
 
-The document API uses four named operator families plus a smaller relationship-specific one.
+Reads and writes share a small set of operator families. Projection is **not** an operator family: `fields` and `exclude_fields` shape the response after lookup and compute processing.
 
 | Family | Used in | Purpose |
 |---|---|---|
 | [Filter operators](#filter-operators) | `payload.filter`, lookup `filter`, lifecycle `when`, `array_filters` | Select documents by field values and logical conditions. |
-| [Compute operators](#compute-operators) | `payload.compute` | Produce aggregate values, or fields derived from each returned document. |
-| [Generator operators](#generator-operators) | `data`, `insert_data`, `update_data` | Generate timestamps, identifiers, and hashes before persistence. |
-| [Mutation operators](#mutation-operators) | `update` data objects | Transform existing numbers, arrays, and fields in place. |
 | [Lookup match operators](#lookup-match-operators) | `payload.lookups.*.match` | Describe the direction of a document relationship. |
-
-Projection is **not** an operator family: `fields` and `exclude_fields` shape the response after lookup and compute processing.
-
----
+| [Compute operators](#compute-operators) | `payload.compute` | Aggregate values, or fields derived from each returned document. |
+| [Mutation operators](#mutation-operators) | `update` data objects | Transform existing numbers, arrays, and fields in place. |
+| [Generator operators](#generator-operators) | `data`, `insert_data`, `update_data` | Generate timestamps, identifiers, and hashes before persistence. |
 
 ### Filter operators
 
@@ -2163,7 +1994,9 @@ That means `status == "active"` **and** `profile.age >= 18`. A bare scalar is eq
 Multiple operators on one field are also ANDed:
 
 ```json
-{ "profile.age": {"$gte": 18, "$lt": 65} }
+{
+  "profile.age": {"$gte": 18, "$lt": 65}
+}
 ```
 
 #### Logical
@@ -2205,7 +2038,10 @@ Multiple operators on one field are also ANDed:
 `$size` accepts an integer directly, or `$eq`, `$ne`, `$gt`, `$gte`, `$lt`, `$lte`:
 
 ```json
-{ "members": {"$size": 3}, "events": {"$size": {"$gt": 0}} }
+{
+  "members": {"$size": 3},
+  "events": {"$size": {"$gt": 0}}
+}
 ```
 
 #### Array wildcards
@@ -2275,37 +2111,56 @@ Tokens: `number`, `boolean`, `string`, `array`, `object`, `null`, `integer`, `re
     "count": 2,
     "total_items": 2,
     "items": [
-      {"_id": "u1", "status": "active", "profile": {"age": 31}, "roles": ["admin"]},
-      {"_id": "u2", "status": "trial", "profile": {"age": 44}, "roles": ["owner"]}
+      {
+        "_id": "u1",
+        "status": "active",
+        "profile": {"age": 31},
+        "roles": ["admin"]
+      },
+      {
+        "_id": "u2",
+        "status": "trial",
+        "profile": {"age": 44},
+        "roles": ["owner"]
+      }
     ],
     "limit": 2,
     "offset": 0,
     "next_offset": null,
     "prev_offset": null,
     "pagination": {
-      "total_items": 2, "count": 2, "per_page": 2,
-      "page": 1, "total_pages": 1, "next_page": null, "prev_page": null
+      "total_items": 2,
+      "count": 2,
+      "per_page": 2,
+      "page": 1,
+      "total_pages": 1,
+      "next_page": null,
+      "prev_page": null
     }
   }
 }
 ```
-
----
 
 ### Sorting
 
 `sort` accepts an object or a comma-separated string. Dot paths are supported; a missing direction means ascending.
 
 ```json
-{ "sort": {"profile.age": -1, "name": 1} }
+{
+  "sort": {"profile.age": -1, "name": 1}
+}
 ```
 
 ```json
-{ "sort": "profile.age desc, name asc" }
+{
+  "sort": "profile.age desc, name asc"
+}
 ```
 
 ```json
-{ "sort": "first_name, last_name" }
+{
+  "sort": "first_name, last_name"
+}
 ```
 
 The last form normalizes to `first_name ASC, last_name ASC`.
@@ -2316,8 +2171,6 @@ The last form normalizes to `first_name ASC, last_name ASC`.
 | FTS `query` | `_search_score ASC, _created_at DESC` |
 | Lookup candidates | `_created_at DESC` |
 | `export_jsonl` | `_created_at DESC` |
-
----
 
 ### Projection
 
@@ -2334,7 +2187,9 @@ Projection shapes returned documents without modifying stored data. It runs **af
 #### `fields` — inclusion
 
 ```json
-{ "fields": ["name", "profile.city", "settings.theme"] }
+{
+  "fields": ["name", "profile.city", "settings.theme"]
+}
 ```
 
 Rules:
@@ -2370,7 +2225,9 @@ Given:
 #### `exclude_fields` — exclusion
 
 ```json
-{ "exclude_fields": ["password", "security.ssn", "internal.notes"] }
+{
+  "exclude_fields": ["password", "security.ssn", "internal.notes"]
+}
 ```
 
 Rules:
@@ -2433,7 +2290,10 @@ Projection dot notation traverses nested **objects**. Arrays are projected as co
 FTS projection:
 
 ```json
-{ "search": "distributed storage", "fields": ["title", "summary", "_search_score"] }
+{
+  "search": "distributed storage",
+  "fields": ["title", "summary", "_search_score"]
+}
 ```
 
 ```json
@@ -2519,16 +2379,104 @@ Projecting lookup and computed fields:
 }
 ```
 
+### Compute operators
+
+Compute operators have two execution modes:
+
+- **`aggregate`** applies them across all documents selected by the operation filter and returns one result object.
+- **`query`** applies them independently to array/object/string values in each fetched document, adding named values to that item **before projection**.
+
+Each compute definition must contain exactly one primary operator. `$distinct: true` and `$filter: {...}` are modifiers, not additional primary operators.
+
+| Operator | Aggregate behavior | Per-row `query` behavior | Example |
+|---|---|---|---|
+| `$count` | Counts rows with `"*"` or non-null field values. | Counts values extracted from an array path. | `"total":{"$count":"*"}` |
+| `$sum` | Sums a numeric field across matching rows. | Sums numeric values in an array path. | `"revenue":{"$sum":"amount"}` |
+| `$avg` | Averages a numeric field across rows. | Averages numeric values in an array path. | `"average":{"$avg":"scores[]"}` |
+| `$min` | Minimum numeric field value. | Minimum numeric array value. | `"minimum":{"$min":"scores[]"}` |
+| `$max` | Maximum numeric field value. | Maximum numeric array value. | `"maximum":{"$max":"scores[]"}` |
+| `$distinct` | Unique values from a field or flattened `[]` path. | Unique values from an array path. | `"countries":{"$distinct":"country"}` |
+| `$size` | **Not supported** | Array length, object key count, string character count, or `null`. | `"item_count":{"$size":"items"}` |
+| `$join` | **Not supported** | Concatenates literals and `$field.path` references into a string. | `"full_name":{"$join":["$first_name"," ","$last_name"]}` |
+
+#### Modifiers
+
+| Modifier | Definition | Example |
+|---|---|---|
+| `$distinct: true` | De-duplicates values before `$count`, `$sum`, or `$avg`. | `{"$count":"country","$distinct":true}` |
+| `$filter: {...}` | Metric-local filter. `aggregate` accepts the full filter operator set. Per-row array filtering accepts `$and`, `$or`, direct equality, `$eq`, `$ne`, `$in`, `$nin`. | `{"$count":"events[]","$filter":{"status":"ok"}}` |
+
+#### Aggregate example
+
+```json
+{
+  "db": "myapp/main",
+  "operation": "aggregate",
+  "namespace": "orders",
+  "payload": {
+    "filter": {"status": "paid"},
+    "compute": {
+      "orders": {"$count": "*"},
+      "revenue": {"$sum": "amount"},
+      "average_order": {"$avg": "amount"},
+      "customers": {"$count": "customer_id", "$distinct": true},
+      "countries": {"$distinct": "shipping.country"}
+    }
+  }
+}
+```
+
+#### Per-row example
+
+```json
+{
+  "db": "myapp/main",
+  "operation": "query",
+  "namespace": "users",
+  "payload": {
+    "compute": {
+      "full_name": {"$join": ["$first_name", " ", "$last_name"]},
+      "score_total": {"$sum": "scores[]"},
+      "score_average": {"$avg": "scores[]"},
+      "tag_count": {"$size": "tags"},
+      "unique_tags": {"$distinct": "tags[]"}
+    },
+    "fields": [
+      "first_name",
+      "last_name",
+      "full_name",
+      "score_total",
+      "score_average",
+      "tag_count",
+      "unique_tags"
+    ]
+  }
+}
+```
+
+```json
+{
+  "_id": "u1",
+  "first_name": "Ada",
+  "last_name": "Lovelace",
+  "full_name": "Ada Lovelace",
+  "score_total": 270,
+  "score_average": 90,
+  "tag_count": 3,
+  "unique_tags": ["math", "systems"]
+}
+```
+
 ---
 
-### Lookup operators
+## Lookup operators
 
 Lookups enrich each query result with documents from another namespace **in the same database**. `payload.lookups` is an object map: each key is the response alias, each value is a lookup specification.
 
 - `local_field` always reads from the **current result context**.
 - `foreign_field` always reads from **candidate documents** in the `from` namespace.
 
-#### Properties
+### Properties
 
 | Property | Type | Default | Description |
 |---|---|---|---|
@@ -2548,62 +2496,89 @@ Lookups enrich each query result with documents from another namespace **in the 
 | `cache_lookup` | bool | `true` | Reuses identical foreign candidate reads within the current request. |
 | `lookups` | object | — | Nested lookup map evaluated against matched foreign documents. |
 
-#### `from` — foreign namespace
+### `from` — foreign namespace
 
 Names the namespace holding candidates. Lookups stay inside the database selected by the outer request; **they cannot join across database files**.
 
 ```json
 {
   "lookups": {
-    "customer": {"from": "users", "local_field": "customer_id", "foreign_field": "_id"}
+    "customer": {
+      "from": "users",
+      "local_field": "customer_id",
+      "foreign_field": "_id"
+    }
   }
 }
 ```
 
-#### `local_field` — current-side values
+### `local_field` — current-side values
 
 Resolves values from the current result context. A plain path is equivalent to `$self.<path>`.
 
 ```json
-{ "local_field": "customer_id" }
+{
+  "local_field": "customer_id"
+}
 ```
 
 Add `[]` to flatten an array for matching:
 
 ```json
-{ "local_field": "favorite_books[]" }
+{
+  "local_field": "favorite_books[]"
+}
 ```
 
 Context prefixes enable nested and dependency-aware paths:
 
 ```json
-{ "local_field": "$root.tenant_id" }
-{ "local_field": "$parent.vendor_id" }
-{ "local_field": "$lookup.items[].product_id" }
+{
+  "local_field": "$root.tenant_id"
+}
 ```
 
-#### `foreign_field` — related-side values
+```json
+{
+  "local_field": "$parent.vendor_id"
+}
+```
+
+```json
+{
+  "local_field": "$lookup.items[].product_id"
+}
+```
+
+### `foreign_field` — related-side values
 
 Always evaluated on candidates from `from`. Nested paths use dot notation:
 
 ```json
-{ "foreign_field": "identity.external_id" }
+{
+  "foreign_field": "identity.external_id"
+}
 ```
 
 Flatten a foreign array when matching one local value against its members:
 
 ```json
-{ "foreign_field": "member_ids[]", "match": "$contains" }
+{
+  "foreign_field": "member_ids[]",
+  "match": "$contains"
+}
 ```
 
 Candidates missing the foreign path simply do not match. `strict_path` applies to **current-context** paths and dynamic filter tokens, not to every candidate's foreign path.
 
-#### `multi` — response cardinality
+### `multi` — response cardinality
 
 `multi: false` returns one object — the first relationship match after lookup sorting — or `null`:
 
 ```json
-{ "customer": {"_id": "u1", "name": "Ada"} }
+{
+  "customer": {"_id": "u1", "name": "Ada"}
+}
 ```
 
 `multi: true` returns an array, including `[]` when `on_missing: "empty"`:
@@ -2619,7 +2594,7 @@ Candidates missing the foreign path simply do not match. `strict_path` applies t
 
 Use `multi: false` for one-to-one and many-to-one; `multi: true` for one-to-many and many-to-many.
 
-#### `filter` — restricting foreign candidates
+### `filter` — restricting foreign candidates
 
 Applies filter operators only to the `from` namespace, evaluated **before** relationship matching. Static and context-derived values may be combined.
 
@@ -2655,7 +2630,7 @@ Applies filter operators only to the `from` namespace, evaluated **before** rela
 
 Any string filter value beginning with `$root.`, `$parent.`, `$self.`, or `$lookup.` is resolved from that context before the foreign query runs.
 
-#### `fields` — lookup-level projection
+### `fields` — lookup-level projection
 
 Applies inclusion projection to each matched foreign document before attaching it. `_id` remains protected. Lookup candidate loading does **not** attach the document table's external `_user_id` column to related documents.
 
@@ -2674,20 +2649,24 @@ Applies inclusion projection to each matched foreign document before attaching i
 
 Lookup specifications do not support `exclude_fields` — use an explicit `fields` allowlist.
 
-> **Lookup projection runs before nested lookups.** Include every field needed by nested `local_field` paths, or the nested lookup has nothing to match on:
->
-> ```json
-> {
->   "fields": ["_id", "name", "vendor_id"],
->   "lookups": {
->     "vendor": {"from": "vendors", "local_field": "vendor_id", "foreign_field": "_id"}
->   }
-> }
-> ```
->
-> Omitting `vendor_id` here would leave the nested vendor lookup without its local value.
+> **Lookup projection runs before nested lookups.** Include every field needed by nested `local_field` paths, or the nested lookup has nothing to match on.
 
-#### `sort` and `limit` — choosing related results
+```json
+{
+  "fields": ["_id", "name", "vendor_id"],
+  "lookups": {
+    "vendor": {
+      "from": "vendors",
+      "local_field": "vendor_id",
+      "foreign_field": "_id"
+    }
+  }
+}
+```
+
+Omitting `vendor_id` here would leave the nested vendor lookup without its local value.
+
+### `sort` and `limit` — choosing related results
 
 `sort` orders foreign candidates before `multi: false` picks its first match and before `limit` truncates a multi-result.
 
@@ -2708,7 +2687,7 @@ Lookup specifications do not support `exclude_fields` — use an explicit `field
 
 > Keep lookup limits bounded: the cap applies **per root document, per lookup alias**. A page of 50 roots with `limit: 100` is 5,000 related documents.
 
-#### `preserve_order` and `dedupe`
+### `preserve_order` and `dedupe`
 
 `preserve_order: true` is meaningful for `$in`: it reorders matched foreign documents according to the flattened local values. Useful for ordered id lists such as favorites, playlists, or manually ranked content.
 
@@ -2725,7 +2704,7 @@ Lookup specifications do not support `exclude_fields` — use an explicit `field
 }
 ```
 
-#### `on_missing` — no-match behavior
+### `on_missing` — no-match behavior
 
 Applies when the local path resolves no values or no foreign document matches.
 
@@ -2737,17 +2716,20 @@ Applies when the local path resolves no values or no foreign document matches.
 
 > `on_missing: "drop"` behaves like a required relationship. It removes root documents **after** lookup processing, so `data.count` for the page can be lower than expected while `data.total_items` still reflects the base query.
 
-#### `strict_path` — missing context validation
+### `strict_path` — missing context validation
 
 With the default `false`, a missing local/context path produces no values and follows `on_missing`. With `true`, a missing `local_field` or a missing context token used by lookup `filter` **rejects the request**.
 
 ```json
-{ "local_field": "$root.required_customer_id", "strict_path": true }
+{
+  "local_field": "$root.required_customer_id",
+  "strict_path": true
+}
 ```
 
 Use strict paths when a missing relationship key indicates malformed data. Keep the default for optional relationships.
 
-#### `cache_lookup` — request-local reuse
+### `cache_lookup` — request-local reuse
 
 With the default `true`, identical candidate reads inside one query request are reused. The cache key includes the foreign namespace, foreign path, match mode, resolved local values, resolved filter, and sort definition.
 
@@ -2760,7 +2742,7 @@ This cache:
 
 Set `false` when each lookup execution must independently read candidates.
 
-#### Lookup match operators
+### Lookup match operators
 
 | Operator | Typical direction | Meaning | Example paths |
 |---|---|---|---|
@@ -2771,7 +2753,7 @@ Set `false` when each lookup execution must independently read candidates.
 
 The names communicate relationship direction. Internally, the selected local and foreign paths are flattened as requested and compared for intersecting values.
 
-#### Path contexts
+### Path contexts
 
 | Prefix | Resolves from | Typical use |
 |---|---|---|
@@ -2780,9 +2762,9 @@ The names communicate relationship direction. Internally, the selected local and
 | `$root.` | Original root query document | Refer back to the root from any depth. |
 | `$lookup.<alias>.` | A completed lookup alias in the same scope | Build a lookup from another lookup's result, including forward references. |
 
-Array traversal uses `[]`, e.g. `$lookup.items[].product_id`. Sibling aliases that do not depend on each other run **concurrently**. References create a dependency graph; Kokoadb topologically schedules them, permits forward references, and rejects unknown aliases or cycles.
+Array traversal uses `[]`, e.g. `$lookup.items[].product_id`. Sibling aliases that do not depend on each other run **concurrently**. References create a dependency graph; KDB topologically schedules them, permits forward references, and rejects unknown aliases or cycles.
 
-#### Nested lookups
+### Nested lookups
 
 Nested `lookups` run against each document matched by the containing lookup. Each nested alias attaches to that **related** document, not to the root item.
 
@@ -2834,7 +2816,7 @@ Nested `lookups` run against each document matched by the containing lookup. Eac
 }
 ```
 
-#### Lookup depth
+### Lookup depth
 
 Depth counts **nested lookup scopes**, not aliases or dependency edges.
 
@@ -2859,9 +2841,15 @@ To request a different maximum for one query:
     "lookup_depth_override": 5,
     "lookups": {
       "level_1": {
-        "from": "one", "local_field": "one_id", "foreign_field": "_id",
+        "from": "one",
+        "local_field": "one_id",
+        "foreign_field": "_id",
         "lookups": {
-          "level_2": {"from": "two", "local_field": "two_id", "foreign_field": "_id"}
+          "level_2": {
+            "from": "two",
+            "local_field": "two_id",
+            "foreign_field": "_id"
+          }
         }
       }
     }
@@ -3092,274 +3080,9 @@ Alias order in the request does not control execution. Here `vendors` appears fi
 
 ---
 
-### Compute operators
+## Write operators
 
-Compute operators have two execution modes:
-
-- **`aggregate`** applies them across all documents selected by the operation filter and returns one result object.
-- **`query`** applies them independently to array/object/string values in each fetched document, adding named values to that item **before projection**.
-
-Each compute definition must contain exactly one primary operator. `$distinct: true` and `$filter: {...}` are modifiers, not additional primary operators.
-
-| Operator | Aggregate behavior | Per-row `query` behavior | Example |
-|---|---|---|---|
-| `$count` | Counts rows with `"*"` or non-null field values. | Counts values extracted from an array path. | `"total":{"$count":"*"}` |
-| `$sum` | Sums a numeric field across matching rows. | Sums numeric values in an array path. | `"revenue":{"$sum":"amount"}` |
-| `$avg` | Averages a numeric field across rows. | Averages numeric values in an array path. | `"average":{"$avg":"scores[]"}` |
-| `$min` | Minimum numeric field value. | Minimum numeric array value. | `"minimum":{"$min":"scores[]"}` |
-| `$max` | Maximum numeric field value. | Maximum numeric array value. | `"maximum":{"$max":"scores[]"}` |
-| `$distinct` | Unique values from a field or flattened `[]` path. | Unique values from an array path. | `"countries":{"$distinct":"country"}` |
-| `$size` | **Not supported** | Array length, object key count, string character count, or `null`. | `"item_count":{"$size":"items"}` |
-| `$join` | **Not supported** | Concatenates literals and `$field.path` references into a string. | `"full_name":{"$join":["$first_name"," ","$last_name"]}` |
-
-#### Modifiers
-
-| Modifier | Definition | Example |
-|---|---|---|
-| `$distinct: true` | De-duplicates values before `$count`, `$sum`, or `$avg`. | `{"$count":"country","$distinct":true}` |
-| `$filter: {...}` | Metric-local filter. `aggregate` accepts the full filter operator set. Per-row array filtering accepts `$and`, `$or`, direct equality, `$eq`, `$ne`, `$in`, `$nin`. | `{"$count":"events[]","$filter":{"status":"ok"}}` |
-
-#### Aggregate example
-
-```json
-{
-  "db": "myapp/main",
-  "operation": "aggregate",
-  "namespace": "orders",
-  "payload": {
-    "filter": {"status": "paid"},
-    "compute": {
-      "orders": {"$count": "*"},
-      "revenue": {"$sum": "amount"},
-      "average_order": {"$avg": "amount"},
-      "customers": {"$count": "customer_id", "$distinct": true},
-      "countries": {"$distinct": "shipping.country"}
-    }
-  }
-}
-```
-
-#### Per-row example
-
-```json
-{
-  "db": "myapp/main",
-  "operation": "query",
-  "namespace": "users",
-  "payload": {
-    "compute": {
-      "full_name": {"$join": ["$first_name", " ", "$last_name"]},
-      "score_total": {"$sum": "scores[]"},
-      "score_average": {"$avg": "scores[]"},
-      "tag_count": {"$size": "tags"},
-      "unique_tags": {"$distinct": "tags[]"}
-    },
-    "fields": ["first_name", "last_name", "full_name", "score_total", "score_average", "tag_count", "unique_tags"]
-  }
-}
-```
-
-```json
-{
-  "_id": "u1",
-  "first_name": "Ada",
-  "last_name": "Lovelace",
-  "full_name": "Ada Lovelace",
-  "score_total": 270,
-  "score_average": 90,
-  "tag_count": 3,
-  "unique_tags": ["math", "systems"]
-}
-```
-
----
-
-### Generator operators
-
-Generator operators are exact single-key `@` directive objects embedded anywhere in `data`, `insert_data`, or `update_data`. Recognized directives are resolved immediately before persistence.
-
-> Unknown `@` keys, and objects with additional sibling keys, remain ordinary document data. A **recognized** directive with an invalid operand or unknown option is rejected rather than stored.
-
-| Operator | Operand | Produces | Example |
-|---|---|---|---|
-| `@now` | `true`, scalar, or options object | Current UTC RFC3339 datetime, optionally shifted and formatted. | `{"@now":{"days":1,"format":"%Y-%m-%d"}}` |
-| `@timestamp` | `true`, scalar, or shift object | Current Unix epoch **milliseconds** after optional shifts. No formatting. | `{"@timestamp":{"seconds":-30}}` |
-| `@uuidv4` | `true` or options object | Random UUIDv4. | `{"@uuidv4":{"prefix":"session:","dash":false}}` |
-| `@uuidv7` | `true` or options object | Time-ordered UUIDv7. | `{"@uuidv7":{"prefix":"evt_"}}` |
-| `@randomid` | `true` or options object | Secure random identifier. | `{"@randomid":{"len":8,"alphabet":"base62","prefix":"tmp_"}}` |
-| `@hash` | Options object | SHA-256 hash of a required string `value`. | `{"@hash":{"value":"Ada","len":12}}` |
-
-Each occurrence is evaluated independently, including inside array items and nested objects. Prefixes and suffixes appear in the returned string but do **not** count toward `len`.
-
-#### `@now`
-
-`@now: true` returns the current UTC datetime using the default `%Y-%m-%dT%H:%M:%SZ` format. Shifts apply before formatting.
-
-| Option | Type | Default | Behavior |
-|---|---|---|---|
-| `days` | signed int | `0` | Adds or subtracts fixed 24-hour periods. |
-| `hours` | signed int | `0` | Adds or subtracts hours. |
-| `minutes` | signed int | `0` | Adds or subtracts minutes. |
-| `seconds` | signed int | `0` | Adds or subtracts seconds. |
-| `format` | non-empty string | `%Y-%m-%dT%H:%M:%SZ` | Chrono/strftime formatting of the shifted UTC datetime. |
-
-```json
-{
-  "current": {"@now": true},
-  "two_hours_from_now": {"@now": {"hours": 2}},
-  "yesterday": {"@now": {"days": -1, "format": "%F"}},
-  "retention_deadline": {"@now": {"days": 30, "hours": 6, "format": "%Y-%m-%dT%H:%M:%SZ"}}
-}
-```
-
-> **Month and year shifts are intentionally unsupported** because they have variable lengths. Calculate calendar-relative dates in the application when month-end, leap-year, locale, or user-timezone behavior matters.
-
-Common format tokens:
-
-| Token | Example | Meaning |
-|---|---|---|
-| `%Y` / `%y` | `2026` / `26` | Four- and two-digit year. |
-| `%q` | `3` | Quarter, `1`–`4`. |
-| `%m` / `%b` / `%B` | `08` / `Aug` / `August` | Month number, abbreviated name, full name. |
-| `%d` | `31` | Zero-padded day of month. |
-| `%j` | `243` | Day of year, `001`–`366`. |
-| `%a` / `%A` | `Mon` / `Monday` | Abbreviated and full weekday name. |
-| `%u` | `1` | ISO weekday, Monday = 1. |
-| `%V` | `36` | ISO week number, `01`–`53`. |
-| `%F` | `2026-08-31` | ISO date; same as `%Y-%m-%d`. |
-| `%H` / `%I` | `17` / `05` | 24-hour and 12-hour clock hour. |
-| `%M` / `%S` | `44` / `56` | Zero-padded minute and second. |
-| `%p` | `PM` | Uppercase AM/PM. |
-| `%R` / `%T` | `17:44` / `17:44:56` | `%H:%M` and `%H:%M:%S`. |
-| `%.3f` | `.275` | Millisecond fraction including the decimal point. |
-| `%z` / `%:z` | `+0000` / `+00:00` | UTC offset. `@now` always evaluates in UTC. |
-| `%+` | `2026-08-31T17:44:56.275+00:00` | ISO 8601 / RFC3339. |
-| `%s` | `1788198296` | Unix seconds, as a string. |
-| `%%` | `%` | Literal percent. |
-
-```json
-{
-  "year": {"@now": {"format": "%Y"}},
-  "date": {"@now": {"format": "%F"}},
-  "time": {"@now": {"format": "%T"}},
-  "with_milliseconds": {"@now": {"format": "%Y-%m-%dT%H:%M:%S%.3fZ"}},
-  "week_key": {"@now": {"format": "%Y-W%V"}}
-}
-```
-
-#### `@timestamp`
-
-Returns the current Unix timestamp in **milliseconds** as a JSON integer. Accepts the same signed `days`, `hours`, `minutes`, `seconds` shifts as `@now`. It does not accept `format` — use `@now` for a formatted string.
-
-```json
-{
-  "created_ms": {"@timestamp": true},
-  "expires_ms": {"@timestamp": {"minutes": 15}},
-  "five_seconds_ago_ms": {"@timestamp": {"seconds": -5}}
-}
-```
-
-#### `@uuidv4` and `@uuidv7`
-
-`@uuidv4` is random. `@uuidv7` embeds time ordering and is preferable when lexicographically sortable identifiers improve index locality. Both accept the same options.
-
-| Option | Type | Default | Behavior |
-|---|---|---|---|
-| `prefix` | string | `""` | Text prepended. |
-| `suffix` | string | `""` | Text appended. |
-| `dash` | bool | `false` | `true` uses the standard dashed representation; otherwise 32 hex characters. |
-
-```json
-{
-  "random_uuid": {"@uuidv4": true},
-  "ordered_uuid": {"@uuidv7": true},
-  "session_id": {"@uuidv4": {"prefix": "session_", "suffix": "_primary", "dash": false}}
-}
-```
-
-#### `@randomid`
-
-Produces an unbiased secure random string. `len` controls only the generated portion.
-
-| Option | Type | Default | Behavior |
-|---|---|---|---|
-| `len` | int `1`–`128` | `12` | Number of generated characters. |
-| `alphabet` | string | `hex` | Allowed character set. |
-| `prefix` / `suffix` | string | `""` | Text around the generated characters. |
-
-| Alphabet | Character set | Size | Typical use |
-|---|---|---|---|
-| `hex` | `0123456789abcdef` | 16 | Lowercase hex ids; hex-only systems. |
-| `numeric` | `0123456789` | 10 | Numeric reference codes. Leading zeroes are preserved because the result is a string. |
-| `base32` | `0123456789ABCDEFGHJKMNPQRSTVWXYZ` | 32 | Crockford-style ids omitting ambiguous `I`, `L`, `O`, `U`. |
-| `base62` | `0-9A-Za-z` | 62 | Most compact case-sensitive URL-safe ids. |
-
-```json
-{
-  "default_hex": {"@randomid": true},
-  "pin": {"@randomid": {"len": 6, "alphabet": "numeric"}},
-  "readable_code": {"@randomid": {"len": 10, "alphabet": "base32"}},
-  "public_id": {"@randomid": {"len": 20, "alphabet": "base62", "prefix": "pub_"}}
-}
-```
-
-#### `@hash`
-
-Deterministically hashes one string and returns lowercase hexadecimal.
-
-| Option | Type | Default | Behavior |
-|---|---|---|---|
-| `value` | string | **Required** | Input string. |
-| `algo` | string | `sha256` | Only `sha256` is currently accepted. |
-| `len` | int `1`–`64` | `64` | Truncates the digest before prefix/suffix. |
-| `prefix` / `suffix` | string | `""` | Text around the digest. |
-
-```json
-{
-  "full_hash": {"@hash": {"value": "Ada"}},
-  "short_hash": {"@hash": {"value": "Ada", "len": 16, "prefix": "sha256_"}}
-}
-```
-
-> `@hash` is **not** password hashing, encryption, or HMAC signing. Passwords, authentication tokens, and keyed signatures must be processed by the application with an appropriate security-specific mechanism.
-
-#### Complete write
-
-```json
-{
-  "db": "myapp/main",
-  "operation": "insert",
-  "namespace": "sessions",
-  "payload": {
-    "data": {
-      "_id": {"@uuidv4": {"prefix": "session:"}},
-      "event_id": {"@uuidv7": true},
-      "short_code": {"@randomid": {"len": 8, "alphabet": "base62", "prefix": "code_"}},
-      "created_at": {"@now": true},
-      "expires_at": {"@now": {"hours": 2}},
-      "date_key": {"@now": {"format": "%Y-%m-%d"}},
-      "created_ms": {"@timestamp": true},
-      "email_hash": {"@hash": {"value": "ada@example.com", "len": 16}}
-    }
-  }
-}
-```
-
-```json
-{
-  "_id": "session:550e8400e29b41d4a716446655440000",
-  "event_id": "0198fc3d47b77a90b37cc77f7d7d40c1",
-  "short_code": "code_9f31a72c",
-  "created_at": "2026-08-07T15:00:00Z",
-  "expires_at": "2026-08-07T17:00:00Z",
-  "created_ms": 1786114800000,
-  "email_hash": "b5fc85e55755f9e0"
-}
-```
-
-Generated values vary per execution; the concrete values above illustrate output shape only.
-
----
+Three tools change *what* gets written: mutation operators transform stored values, positional selectors target matching array elements, and generator operators produce values at write time.
 
 ### Mutation operators
 
@@ -3436,8 +3159,6 @@ Controlled by `KOKOADB_STRICT_MUTATIONS_OPERATORS`:
 
 Permissive mode is forgiving during migrations; strict mode is better once your write paths are stable.
 
----
-
 ### Positional array updates
 
 Use named positional selectors when an update should affect only array elements matching a condition. The syntax is `$[name]` in the mutation path, with the condition supplied in `payload.array_filters`.
@@ -3481,9 +3202,202 @@ Rules:
 
 Available in direct `update`, bulk/filter updates, data-array updates, `upsert` updates, transactions, and accepted-write preparation.
 
+### Generator operators
+
+Generator operators are exact single-key `@` directive objects embedded anywhere in `data`, `insert_data`, or `update_data`. Recognized directives are resolved immediately before persistence.
+
+> Unknown `@` keys, and objects with additional sibling keys, remain ordinary document data. A **recognized** directive with an invalid operand or unknown option is rejected rather than stored.
+
+| Operator | Operand | Produces | Example |
+|---|---|---|---|
+| `@now` | `true`, scalar, or options object | Current UTC RFC3339 datetime, optionally shifted and formatted. | `{"@now":{"days":1,"format":"%Y-%m-%d"}}` |
+| `@timestamp` | `true`, scalar, or shift object | Current Unix epoch **milliseconds** after optional shifts. No formatting. | `{"@timestamp":{"seconds":-30}}` |
+| `@uuidv4` | `true` or options object | Random UUIDv4. | `{"@uuidv4":{"prefix":"session:","dash":false}}` |
+| `@uuidv7` | `true` or options object | Time-ordered UUIDv7. | `{"@uuidv7":{"prefix":"evt_"}}` |
+| `@randomid` | `true` or options object | Secure random identifier. | `{"@randomid":{"len":8,"alphabet":"base62","prefix":"tmp_"}}` |
+| `@hash` | Options object | SHA-256 hash of a required string `value`. | `{"@hash":{"value":"Ada","len":12}}` |
+
+Each occurrence is evaluated independently, including inside array items and nested objects. Prefixes and suffixes appear in the returned string but do **not** count toward `len`.
+
+#### `@now`
+
+`@now: true` returns the current UTC datetime using the default `%Y-%m-%dT%H:%M:%SZ` format. Shifts apply before formatting.
+
+| Option | Type | Default | Behavior |
+|---|---|---|---|
+| `days` | signed int | `0` | Adds or subtracts fixed 24-hour periods. |
+| `hours` | signed int | `0` | Adds or subtracts hours. |
+| `minutes` | signed int | `0` | Adds or subtracts minutes. |
+| `seconds` | signed int | `0` | Adds or subtracts seconds. |
+| `format` | non-empty string | `%Y-%m-%dT%H:%M:%SZ` | Chrono/strftime formatting of the shifted UTC datetime. |
+
+```json
+{
+  "current": {"@now": true},
+  "two_hours_from_now": {"@now": {"hours": 2}},
+  "yesterday": {"@now": {"days": -1, "format": "%F"}},
+  "retention_deadline": {
+    "@now": {"days": 30, "hours": 6, "format": "%Y-%m-%dT%H:%M:%SZ"}
+  }
+}
+```
+
+> **Month and year shifts are intentionally unsupported** because they have variable lengths. Calculate calendar-relative dates in the application when month-end, leap-year, locale, or user-timezone behavior matters.
+
+Common format tokens:
+
+| Token | Example | Meaning |
+|---|---|---|
+| `%Y` / `%y` | `2026` / `26` | Four- and two-digit year. |
+| `%q` | `3` | Quarter, `1`–`4`. |
+| `%m` / `%b` / `%B` | `08` / `Aug` / `August` | Month number, abbreviated name, full name. |
+| `%d` | `31` | Zero-padded day of month. |
+| `%j` | `243` | Day of year, `001`–`366`. |
+| `%a` / `%A` | `Mon` / `Monday` | Abbreviated and full weekday name. |
+| `%u` | `1` | ISO weekday, Monday = 1. |
+| `%V` | `36` | ISO week number, `01`–`53`. |
+| `%F` | `2026-08-31` | ISO date; same as `%Y-%m-%d`. |
+| `%H` / `%I` | `17` / `05` | 24-hour and 12-hour clock hour. |
+| `%M` / `%S` | `44` / `56` | Zero-padded minute and second. |
+| `%p` | `PM` | Uppercase AM/PM. |
+| `%R` / `%T` | `17:44` / `17:44:56` | `%H:%M` and `%H:%M:%S`. |
+| `%.3f` | `.275` | Millisecond fraction including the decimal point. |
+| `%z` / `%:z` | `+0000` / `+00:00` | UTC offset. `@now` always evaluates in UTC. |
+| `%+` | `2026-08-31T17:44:56.275+00:00` | ISO 8601 / RFC3339. |
+| `%s` | `1788198296` | Unix seconds, as a string. |
+| `%%` | `%` | Literal percent. |
+
+```json
+{
+  "year": {"@now": {"format": "%Y"}},
+  "date": {"@now": {"format": "%F"}},
+  "time": {"@now": {"format": "%T"}},
+  "with_milliseconds": {"@now": {"format": "%Y-%m-%dT%H:%M:%S%.3fZ"}},
+  "week_key": {"@now": {"format": "%Y-W%V"}}
+}
+```
+
+#### `@timestamp`
+
+Returns the current Unix timestamp in **milliseconds** as a JSON integer. Accepts the same signed `days`, `hours`, `minutes`, `seconds` shifts as `@now`. It does not accept `format` — use `@now` for a formatted string.
+
+```json
+{
+  "created_ms": {"@timestamp": true},
+  "expires_ms": {"@timestamp": {"minutes": 15}},
+  "five_seconds_ago_ms": {"@timestamp": {"seconds": -5}}
+}
+```
+
+#### `@uuidv4` and `@uuidv7`
+
+`@uuidv4` is random. `@uuidv7` embeds time ordering and is preferable when lexicographically sortable identifiers improve index locality. Both accept the same options.
+
+| Option | Type | Default | Behavior |
+|---|---|---|---|
+| `prefix` | string | `""` | Text prepended. |
+| `suffix` | string | `""` | Text appended. |
+| `dash` | bool | `false` | `true` uses the standard dashed representation; otherwise 32 hex characters. |
+
+```json
+{
+  "random_uuid": {"@uuidv4": true},
+  "ordered_uuid": {"@uuidv7": true},
+  "session_id": {
+    "@uuidv4": {"prefix": "session_", "suffix": "_primary", "dash": false}
+  }
+}
+```
+
+#### `@randomid`
+
+Produces an unbiased secure random string. `len` controls only the generated portion.
+
+| Option | Type | Default | Behavior |
+|---|---|---|---|
+| `len` | int `1`–`128` | `12` | Number of generated characters. |
+| `alphabet` | string | `hex` | Allowed character set. |
+| `prefix` / `suffix` | string | `""` | Text around the generated characters. |
+
+| Alphabet | Character set | Size | Typical use |
+|---|---|---|---|
+| `hex` | `0123456789abcdef` | 16 | Lowercase hex ids; hex-only systems. |
+| `numeric` | `0123456789` | 10 | Numeric reference codes. Leading zeroes are preserved because the result is a string. |
+| `base32` | `0123456789ABCDEFGHJKMNPQRSTVWXYZ` | 32 | Crockford-style ids omitting ambiguous `I`, `L`, `O`, `U`. |
+| `base62` | `0-9A-Za-z` | 62 | Most compact case-sensitive URL-safe ids. |
+
+```json
+{
+  "default_hex": {"@randomid": true},
+  "pin": {"@randomid": {"len": 6, "alphabet": "numeric"}},
+  "readable_code": {"@randomid": {"len": 10, "alphabet": "base32"}},
+  "public_id": {
+    "@randomid": {"len": 20, "alphabet": "base62", "prefix": "pub_"}
+  }
+}
+```
+
+#### `@hash`
+
+Deterministically hashes one string and returns lowercase hexadecimal.
+
+| Option | Type | Default | Behavior |
+|---|---|---|---|
+| `value` | string | **Required** | Input string. |
+| `algo` | string | `sha256` | Only `sha256` is currently accepted. |
+| `len` | int `1`–`64` | `64` | Truncates the digest before prefix/suffix. |
+| `prefix` / `suffix` | string | `""` | Text around the digest. |
+
+```json
+{
+  "full_hash": {"@hash": {"value": "Ada"}},
+  "short_hash": {"@hash": {"value": "Ada", "len": 16, "prefix": "sha256_"}}
+}
+```
+
+> `@hash` is **not** password hashing, encryption, or HMAC signing. Passwords, authentication tokens, and keyed signatures must be processed by the application with an appropriate security-specific mechanism.
+
+#### Complete write
+
+```json
+{
+  "db": "myapp/main",
+  "operation": "insert",
+  "namespace": "sessions",
+  "payload": {
+    "data": {
+      "_id": {"@uuidv4": {"prefix": "session:"}},
+      "event_id": {"@uuidv7": true},
+      "short_code": {
+        "@randomid": {"len": 8, "alphabet": "base62", "prefix": "code_"}
+      },
+      "created_at": {"@now": true},
+      "expires_at": {"@now": {"hours": 2}},
+      "date_key": {"@now": {"format": "%Y-%m-%d"}},
+      "created_ms": {"@timestamp": true},
+      "email_hash": {"@hash": {"value": "ada@example.com", "len": 16}}
+    }
+  }
+}
+```
+
+```json
+{
+  "_id": "session:550e8400e29b41d4a716446655440000",
+  "event_id": "0198fc3d47b77a90b37cc77f7d7d40c1",
+  "short_code": "code_9f31a72c",
+  "created_at": "2026-08-07T15:00:00Z",
+  "expires_at": "2026-08-07T17:00:00Z",
+  "created_ms": 1786114800000,
+  "email_hash": "b5fc85e55755f9e0"
+}
+```
+
+Generated values vary per execution; the concrete values above illustrate output shape only.
+
 ---
 
-### Document lifecycle transitions
+## Document lifecycle transitions
 
 Lifecycle transitions are durable, named, **one-time conditional mutations**. Use them when a document should change later only if its state still satisfies a condition — expiring an unaccepted invitation, timing out an unfinished job, publishing content, assigning a TTL after a status change.
 
@@ -3493,7 +3407,7 @@ Compare with TTL:
 - A transition evaluates current document state at `execute_at` and **conditionally** updates fields.
 - A transition may set `ttl_seconds` and `expiry_behavior`, delegating later expiration back to TTL.
 
-#### Shape
+### Shape
 
 `payload.lifecycle` accepts one object or a non-empty array. Every item requires a unique `name`, exactly one time selector, a `when` filter object, and a non-empty `update` object.
 
@@ -3507,7 +3421,7 @@ Compare with TTL:
 | `ttl_seconds` | int | No | `1+` assigns a TTL from execution time; `0` clears the existing TTL. |
 | `expiry_behavior` | string | No | `archive` or `delete`, applied with the transition. |
 
-#### Attach to an insert
+### Attach to an insert
 
 A singular insert can create the document and its transitions in the same SQLite transaction. Bulk `data: [...]` with lifecycle is rejected.
 
@@ -3522,20 +3436,14 @@ A singular insert can create the document and its transitions in the same SQLite
     "lifecycle": {
       "name": "expire_invitation",
       "after_seconds": 86400,
-      "when": {
-        "accepted_at": {"$exists": false},
-        "status": "pending"
-      },
-      "update": {
-        "status": "expired",
-        "expired_at": {"@now": true}
-      }
+      "when": {"accepted_at": {"$exists": false}, "status": "pending"},
+      "update": {"status": "expired", "expired_at": {"@now": true}}
     }
   }
 }
 ```
 
-#### Attach multiple transitions to an update
+### Attach multiple transitions to an update
 
 An explicit-ID update may atomically alter a document and schedule several independent transitions. Filter updates and update arrays cannot carry lifecycle definitions.
 
@@ -3587,7 +3495,7 @@ Committed write responses include scheduling metadata:
 
 > Accepted writes return prepared document acknowledgement data but **do not promise transition ids** before the queued write commits. Use `list_transitions` with the document id, or use committed mode when you need the ids immediately.
 
-#### `schedule_transition`
+### `schedule_transition`
 
 Creates or replaces one named transition without otherwise modifying the document. `document_id` or `id` is required. Namespace is optional because document ids are global; when supplied it is a strict ownership check.
 
@@ -3610,7 +3518,7 @@ Creates or replaces one named transition without otherwise modifying the documen
 }
 ```
 
-#### `get_transition` and `list_transitions`
+### `get_transition` and `list_transitions`
 
 Select one transition with `transition_id`, or with `document_id` plus `name`:
 
@@ -3640,7 +3548,7 @@ Select one transition with `transition_id`, or with `document_id` plus `name`:
 
 Transition items expose `transition_id`, `document_id`, `namespace`, `name`, `execute_at`, `when`, `update`, TTL options, `status`, `attempts`, error/skip diagnostics, and timestamps.
 
-#### `cancel_transition` and `retry_transition`
+### `cancel_transition` and `retry_transition`
 
 Cancellation only changes a `pending` transition, retaining it as `cancelled` history:
 
@@ -3662,7 +3570,7 @@ Execution failures remain `failed`; **there is no automatic retry.** Explicit re
 }
 ```
 
-#### Statuses
+### Statuses
 
 | Status | Meaning |
 |---|---|
@@ -3673,7 +3581,7 @@ Execution failures remain `failed`; **there is no automatic retry.** Explicit re
 | `failed` | Evaluation or update failed; inspect `last_error` and retry explicitly if appropriate. |
 | `cancelled` | Pending execution was intentionally disabled. |
 
-#### Execution rules
+### Execution rules
 
 - The background reaper runs a bounded lifecycle pass for active databases, selecting at most **100 due rows per database pass** and submitting execution through the per-database committed write coordinator.
 - `reap_db` runs both TTL maintenance and due lifecycle transitions immediately.
@@ -3685,314 +3593,45 @@ Execution failures remain `failed`; **there is no automatic retry.** Explicit re
 
 ---
 
-### Import and export
+## Search and indexes
 
-#### `import_jsonl`
+### Full-text search
 
-Creates a background job that streams newline-delimited JSON into one namespace in bounded batches. Use it instead of `insert` for large files, resumable ingestion, S3 sources, or migrations needing conflict and field-cleanup policies.
-
-The gateway records the job and returns immediately. Background workers claim it through `__kdb_jobs`, persist progress after each batch, and allow another worker to continue a resumable failed job from its recorded line/byte offset.
-
-**Requirements**
-
-- One concrete top-level `namespace`, which may be created by the import.
-- `source_path` is required.
-- Every decompressed line must be one valid UTF-8 JSON object.
-- Supported sources: local `.jsonl`, local `.jsonl.zst`, `s3://….jsonl`, `s3://….jsonl.zst`.
-
-**Options**
-
-| Property | Type | Default | Description |
-|---|---|---|---|
-| `source_path` | string | **Required** | Local path or `s3://bucket/key`. Compression detected from `.zst`. |
-| `source_hash` | string | S3 metadata when present | Caller-provided source identity for duplicate-job detection. For S3, also validated against `x-amz-meta-source-hash`; local imports treat it as a caller-supplied identity. |
-| `on_conflict` | string | `error` | `_id` conflict policy: `error`, `skip`, `replace`, or `merge`. |
-| `ignore_input_id` | bool | `false` | Removes incoming `_id` and `id`, then generates a new `_id`. `_key` remains ordinary data. |
-| `drop_keys` | string[] | `[]` | Removes named top-level or dot-path fields before persistence. `_id` cannot be dropped this way. |
-| `allow_system_timestamps` | bool | `false` | Accepts imported `_created_at` / `_modified_at`. If only `_created_at` exists, it is also used as `_modified_at`. |
-| `batch_size` | int | `500` | Documents per committed batch, clamped to `1..10000`. |
-| `resumable` | bool | `false` | Allows a failed job to be reopened with `continue_job`. |
-
-If a source hash matches an equivalent active or completed import for the same namespace **and** the same import options, Kokoadb returns the existing job with `deduped: true` instead of enqueuing a duplicate.
-
-#### Import a local file
-
-```json
-{
-  "db": "myapp/main",
-  "operation": "import_jsonl",
-  "namespace": "users",
-  "payload": {
-    "source_path": "/data/imports/users.jsonl",
-    "on_conflict": "merge",
-    "batch_size": 1000,
-    "resumable": true
-  }
-}
-```
-
-#### Import a compressed S3 migration
-
-```json
-{
-  "db": "myapp/main",
-  "operation": "import_jsonl",
-  "namespace": "users",
-  "payload": {
-    "source_path": "s3://migration-bucket/exports/users.jsonl.zst",
-    "source_hash": "upload-2026-08-07-users-v3",
-    "on_conflict": "replace",
-    "ignore_input_id": false,
-    "drop_keys": ["legacy.password", "temporary_flag"],
-    "allow_system_timestamps": true,
-    "batch_size": 2000,
-    "resumable": true
-  }
-}
-```
-
-#### Response
-
-```json
-{
-  "status": "success",
-  "data": {
-    "job_id": "17ed650141934293b15200810a0d83f3",
-    "status": "queued",
-    "namespace": "users",
-    "source_path": "/data/imports/users.jsonl",
-    "on_conflict": "merge",
-    "ignore_input_id": false,
-    "allow_system_timestamps": false,
-    "batch_size": 1000,
-    "resumable": true
-  }
-}
-```
-
-Use `get_job` to inspect progress, `continue_job` to reopen a resumable failed import, `abort_job` to make it terminal.
-
----
-
-#### Browser upload to S3
-
-`create_import_upload_url` creates a short-lived presigned S3 `PUT` request for an import source. Available only when `KOKOADB_STORAGE_MODE=s3`. It is authenticated like every gateway operation and does **not** create, open, or modify the selected database.
-
-The Admin UI uses this to upload a local `.jsonl` or `.jsonl.zst` directly to S3. Kokoadb signs the upload but never proxies or buffers the file, so browser memory and request-size limits do not grow with the import file.
-
-```json
-{
-  "db": "myapp/main",
-  "operation": "create_import_upload_url",
-  "payload": {
-    "filename": "users.jsonl.zst",
-    "content_type": "application/zstd",
-    "source_hash": "migration-users-v4",
-    "expires_in": 900
-  }
-}
-```
-
-| Property | Type | Default | Description |
-|---|---|---|---|
-| `filename` | string | **Required** | Plain filename ending in `.jsonl` or `.jsonl.zst`. Paths and unsafe characters are rejected. |
-| `content_type` | string | `application/x-ndjson` | Bound into the signed request. Use `application/zstd` for compressed input. |
-| `source_hash` | string | empty | Written as `x-amz-meta-source-hash`; pass the same value to `import_jsonl` for deduplication and validation. |
-| `expires_in` | int | `900` | URL lifetime in seconds, clamped to `60..3600`. |
-
-```json
-{
-  "status": "success",
-  "data": {
-    "upload_url": "https://bucket.s3.amazonaws.com/...signed-query...",
-    "source_path": "s3://bucket/data/kokoadb/data/imports/myapp/main/7c.../users.jsonl.zst",
-    "filename": "users.jsonl.zst",
-    "method": "PUT",
-    "required_headers": {
-      "content-type": "application/zstd",
-      "x-amz-meta-source-hash": "migration-users-v4"
-    },
-    "expires_in": 900,
-    "expires_at": "2026-09-05T14:15:00Z"
-  }
-}
-```
-
-Upload the bytes to `upload_url` with the returned method and **every** `required_headers` entry. After S3 returns success, submit `import_jsonl` with the returned `source_path`.
-
-> **Never send the presigned URL back as `source_path`.** The URL is a temporary bearer credential; `source_path` is the stable object URI.
-
-The bucket must allow browser CORS for the Admin UI origin — at minimum `PUT` plus the `content-type` and `x-amz-meta-source-hash` request headers:
-
-```json
-[
-  {
-    "AllowedOrigins": ["https://kokoa-admin.example.com"],
-    "AllowedMethods": ["PUT"],
-    "AllowedHeaders": ["content-type", "x-amz-meta-source-hash"],
-    "ExposeHeaders": ["etag"],
-    "MaxAgeSeconds": 3600
-  }
-]
-```
-
-Use the exact production Admin UI origin instead of `*`. Kokoadb's S3 credentials need `s3:PutObject` for the configured upload prefix and `s3:GetObject` so the import worker can read the uploaded object.
-
----
-
-#### `export_jsonl`
-
-Creates a background job that queries documents and writes newline-delimited JSON in bounded parts before finalizing one output object. Use it for data portability, migrations, analytics handoff, offline processing, and large downloads that must not block the gateway.
-
-**Scope and output**
-
-- Select one namespace with a string, several with an array, or all with `namespace: "*"` / `scope: "all"`.
-- If `target_path` is omitted, Kokoadb generates a path under the configured export destination.
-- A local target writes to local storage; an `s3://bucket/prefix/object` target uses configured S3 credentials.
-- `compress: true` produces `.jsonl.zst`; `false` produces `.jsonl`.
-
-**Options**
-
-| Property | Type | Default | Description |
-|---|---|---|---|
-| `target_path` | string | Generated | Local path or S3 URI. The canonical extension is added when needed. |
-| `compress` | bool | `true` | Zstandard-compressed JSONL. |
-| `include_system_timestamps` | bool | `true` | Includes `_created_at` / `_modified_at` in each object. |
-| `filter` | object | `{}` | Filter applied to the export source. |
-| `sort` | string \| object | `_created_at DESC` | Stable export order; dot paths supported. |
-| `limit` | int | Unlimited | Maximum documents to export. |
-| `offset` | int | `0` | Starting offset. |
-| `fields` | string[] | All | Include projection. `_id` retained. |
-| `exclude_fields` | string[] | `[]` | Exclude projection. `_id` retained. |
-| `include_archive` | bool | `false` | Exports live and archived. |
-| `archive_only` | bool | `false` | Exports archived only. Cannot combine with `include_archive: true`. |
-
-`page` and `per_page` are accepted for shape compatibility, but execution uses `limit` and `offset` — use those for deterministic exports.
-
-```json
-{
-  "db": "myapp/main",
-  "operation": "export_jsonl",
-  "namespace": "users",
-  "payload": {
-    "filter": {"status": "active"},
-    "sort": "_created_at asc",
-    "fields": ["_id", "email", "name"],
-    "compress": true,
-    "include_system_timestamps": true
-  }
-}
-```
-
-Export archive data to S3:
-
-```json
-{
-  "db": "myapp/main",
-  "operation": "export_jsonl",
-  "namespace": "users",
-  "payload": {
-    "target_path": "s3://exports-bucket/kokoa/users-archive",
-    "archive_only": true,
-    "sort": "_created_at asc",
-    "limit": 1000000,
-    "offset": 0,
-    "exclude_fields": ["password", "ssn"],
-    "compress": true
-  }
-}
-```
-
-```json
-{
-  "status": "success",
-  "data": {
-    "job_id": "dd21d1525b4544c4b70916572dcb30ea",
-    "status": "queued",
-    "target_path": "/data/exports/20260807T120000Z__myapp_main.jsonl.zst",
-    "compress": true,
-    "include_system_timestamps": true
-  }
-}
-```
-
----
-
-#### Presigned downloads
-
-`create_download_url` returns a short-lived presigned S3 `GET` URL for a completed artifact **already known to Kokoadb**. It never accepts an arbitrary object path, which keeps the gateway from becoming a general-purpose signer for unrelated bucket objects.
-
-| `type` | Required selector | Resolution rule |
-|---|---|---|
-| `export` | `job_id` | Must be an existing completed `export_jsonl` job whose final target is on S3. |
-| `backup` | `backup_id` | Must exist in `__kdb_backup_catalog` with an S3 artifact path. |
-| `snapshot` | `snapshot_id` or `latest: true` | Must exist in the database's current remote manifest. The immutable versioned object is signed. |
-
-```json
-{
-  "db": "myapp/main",
-  "operation": "create_download_url",
-  "payload": {"type": "export", "job_id": "17ed650141934293b15200810a0d83f3", "expires_in": 300}
-}
-```
-
-```json
-{
-  "db": "myapp/main",
-  "operation": "create_download_url",
-  "payload": {"type": "backup", "backup_id": "565bcaf177fc49198a534a0c5c95330c"}
-}
-```
-
-```json
-{
-  "db": "myapp/main",
-  "operation": "create_download_url",
-  "payload": {"type": "snapshot", "latest": true}
-}
-```
-
-`snapshot_id` and `latest: true` are mutually exclusive. `expires_in` defaults to `300` seconds, clamped to `60..3600`.
-
-```json
-{
-  "status": "success",
-  "data": {
-    "type": "export",
-    "artifact_id": "17ed650141934293b15200810a0d83f3",
-    "download_url": "https://bucket.s3.amazonaws.com/...signed-query...",
-    "source_path": "s3://bucket/exports/users.jsonl.zst",
-    "filename": "users.jsonl.zst",
-    "content_type": "application/zstd",
-    "size_bytes": 18432000,
-    "expires_in": 300,
-    "expires_at": "2026-09-05T14:05:00Z"
-  }
-}
-```
-
-Before signing, Kokoadb performs an S3 `HEAD` to confirm the resolved object exists and to return its actual size and stored content type. The URL forces browser download disposition and should be treated as a temporary bearer credential.
-
-> Local exports and backups are **rejected** by this S3-only first version.
-
----
-
-#### Job control
-
-All background work shares one job system and these four operations.
+FTS uses SQLite FTS5 over **live documents only**.
 
 | Operation | Required | Optional | Purpose |
 |---|---|---|---|
-| `get_job` | `job_id` | `job_type` | Read one job row. |
-| `list_jobs` | — | `job_type`, `status`, `limit`, `offset` | List jobs with filters. |
-| `continue_job` | `job_id` | `job_type` | Resume or retry a resumable or failed job. |
-| `abort_job` | `job_id` | `job_type` | Abort a running or queued job and release its lease. |
+| `enable_fts_index` | — | `enable` (default `true`) | Toggles the database-level FTS accessibility flag only. |
+| `reindex_fts` | — | — | Queues an index build or rebuild. On completion, existing live documents are indexed and search is enabled. |
+| `drop_fts_index` | — | — | Queues removal of the index and its triggers and disables search. |
+
+**Getting FTS working**
+
+New databases start with FTS5 enabled and ready. Creation installs the empty index and triggers before the first write, including when `insert` creates the database. The triggers maintain the index as live documents change; no scheduled rebuild is needed.
+
+Set `KOKOADB_FTS_DEFAULT_ENABLED=false` to create new databases with no FTS index. This setting never changes an existing database, including one loaded from S3. For any database without an index, run `reindex_fts` and wait for `get_job` to report completion before searching.
+
+To pause search without removing the index, call `enable_fts_index` with `enable: false`. The triggers keep the index current, so turning access back on does not require a rebuild. To remove the index and stop maintaining it, use `drop_fts_index`.
+
+See [full-text query](#full-text-query) for search syntax, scoring, and constraints.
+
+### Manual indexes
+
+| Operation | Required | Optional |
+|---|---|---|
+| `create_index` | `index_path` | `index_name` |
+| `drop_index` | `index_name` or `index_path` | — |
+| `list_indexes` | — | — |
+
+KDB also indexes automatically: query heatmaps identify frequently filtered or sorted JSON paths and create bounded expression indexes without intervention. Manual indexes complement that for paths you already know are hot.
 
 ```json
-{ "db": "myapp/main", "operation": "list_jobs", "payload": {"job_type": "import_jsonl", "status": "failed"} }
+{
+  "db": "myapp/main",
+  "operation": "create_index",
+  "payload": {"index_path": "profile.email"}
+}
 ```
-
-Terminal import/export job history is retained for `KOKOADB_JOB_RETENTION_DAYS` (default 30).
 
 ---
 
@@ -4000,7 +3639,7 @@ Terminal import/export job history is retained for `KOKOADB_JOB_RETENTION_DAYS` 
 
 Identity operations store login-related **metadata** for your app.
 
-> **Kokoadb does not authenticate.** It never verifies passwords, validates OAuth tokens, issues sessions, or enforces permissions. It stores users, provider links, statuses, and token hashes so your application does not have to build that schema.
+> **KDB does not authenticate.** It never verifies passwords, validates OAuth tokens, issues sessions, or enforces permissions. It stores users, provider links, statuses, and token hashes so your application does not have to build that schema.
 
 Internal tables:
 
@@ -4015,14 +3654,14 @@ Internal tables:
 
 - User ids default to dashless UUIDv4. `user_create` accepts any non-empty string as a caller-provided `user_id`; the value is trimmed and otherwise preserved.
 - `first_name`, `last_name`, and `profile_photo` are first-class profile columns.
-- `requires_password_change` is an application-facing signal. Kokoadb stores and returns it but does not enforce login behavior.
+- `requires_password_change` is an application-facing signal. KDB stores and returns it but does not enforce login behavior.
 - Presentation preferences such as `display_name`, `timezone`, and `locale` belong in `data`.
 - **Store `password_hash`, never raw passwords. Store `token_hash`, never raw tokens.**
 - Status values are app-defined strings.
 - Soft-deleted users keep email and provider identity reserved.
 - `purge: true` hard-deletes the user, providers, tokens, and events.
 - `password_hash` is excluded from all identity reads by default. Only `user_get` with `include_credentials: true` adds it to the returned user item.
-- Treat `include_credentials: true` as server-to-server behavior. Do not expose the Kokoadb access key, submitted password, or returned hash to a browser or untrusted client.
+- Treat `include_credentials: true` as server-to-server behavior. Do not expose the KDB access key, submitted password, or returned hash to a browser or untrusted client.
 
 ### `user_create`
 
@@ -4044,8 +3683,16 @@ The batch maximum is `KOKOADB_IDENTITY_CREATE_MAX_BATCH` (default 500, minimum 1
   "operation": "user_create",
   "payload": {
     "users": [
-      {"user_id": "legacy-123", "email": "alice@example.com", "first_name": "Alice"},
-      {"email": "bob@example.com", "provider": "google", "provider_user_id": "google-456"}
+      {
+        "user_id": "legacy-123",
+        "email": "alice@example.com",
+        "first_name": "Alice"
+      },
+      {
+        "email": "bob@example.com",
+        "provider": "google",
+        "provider_user_id": "google-456"
+      }
     ],
     "on_error": "continue",
     "commit": true
@@ -4064,8 +3711,18 @@ Committed batch response (user items abbreviated):
     "succeeded": 2,
     "failed": 0,
     "results": [
-      {"index": 0, "user_id": "legacy-123", "status": "success", "item": {"id": "legacy-123", "email": "alice@example.com"}},
-      {"index": 1, "user_id": "generated-id", "status": "success", "item": {"id": "generated-id", "email": "bob@example.com"}}
+      {
+        "index": 0,
+        "user_id": "legacy-123",
+        "status": "success",
+        "item": {"id": "legacy-123", "email": "alice@example.com"}
+      },
+      {
+        "index": 1,
+        "user_id": "generated-id",
+        "status": "success",
+        "item": {"id": "generated-id", "email": "bob@example.com"}
+      }
     ]
   }
 }
@@ -4117,13 +3774,21 @@ Create and link a provider identity in one call:
 **Required:** one of `user_id`, `id`, `email`, `username` — or `provider` + `provider_user_id`.
 
 ```json
-{ "db": "app/main", "operation": "user_get", "payload": {"email": "user@example.com"} }
+{
+  "db": "app/main",
+  "operation": "user_get",
+  "payload": {"email": "user@example.com"}
+}
 ```
 
 Provider lookup, after your app validates the OAuth response:
 
 ```json
-{ "db": "app/main", "operation": "user_get", "payload": {"provider": "github", "provider_user_id": "827364"} }
+{
+  "db": "app/main",
+  "operation": "user_get",
+  "payload": {"provider": "github", "provider_user_id": "827364"}
+}
 ```
 
 Set `include_credentials: true` when a trusted application backend needs the stored password hash for verification. The hash is added directly to the returned user item alongside `id`, `email`, `password_algo`, and the other user fields. `user_query` and `user_get_details` never include it. `user_get` does not use the query-response cache.
@@ -4132,10 +3797,7 @@ Set `include_credentials: true` when a trusted application backend needs the sto
 {
   "db": "app/main",
   "operation": "user_get",
-  "payload": {
-    "email": "user@example.com",
-    "include_credentials": true
-  }
+  "payload": {"email": "user@example.com", "include_credentials": true}
 }
 ```
 
@@ -4171,7 +3833,11 @@ Fetches one user together with linked providers, available login methods, and re
 Response includes the user profile and status, linked provider records, inferred login methods (password, Google, GitHub, …), and recent identity events.
 
 ```json
-{ "db": "app/main", "operation": "user_get_details", "payload": {"user_id": "f9c1b3a9e2a84f9aa0bdb88e8c12f001"} }
+{
+  "db": "app/main",
+  "operation": "user_get_details",
+  "payload": {"user_id": "f9c1b3a9e2a84f9aa0bdb88e8c12f001"}
+}
 ```
 
 ### `user_update`
@@ -4184,7 +3850,10 @@ Updates one identity profile. `requires_password_change` accepts both `true` and
 {
   "db": "app/main",
   "operation": "user_update",
-  "payload": {"user_id": "f9c1b3a9e2a84f9aa0bdb88e8c12f001", "requires_password_change": false}
+  "payload": {
+    "user_id": "f9c1b3a9e2a84f9aa0bdb88e8c12f001",
+    "requires_password_change": false
+  }
 }
 ```
 
@@ -4238,7 +3907,12 @@ For application data, use `"sort": "data.score desc, first_name"`.
 {
   "db": "app/main",
   "operation": "user_query",
-  "payload": {"search": "gmail.com", "status": "active", "page": 1, "per_page": 25}
+  "payload": {
+    "search": "gmail.com",
+    "status": "active",
+    "page": 1,
+    "per_page": 25
+  }
 }
 ```
 
@@ -4382,7 +4056,10 @@ The response contains `revoked_count` and safe `token_ids`; each change records 
 {
   "db": "app/main",
   "operation": "user_revoke_token",
-  "payload": {"user_id": "f9c1b3a9e2a84f9aa0bdb88e8c12f001", "kind": "api_key"}
+  "payload": {
+    "user_id": "f9c1b3a9e2a84f9aa0bdb88e8c12f001",
+    "kind": "api_key"
+  }
 }
 ```
 
@@ -4399,7 +4076,10 @@ The response contains `revoked_count` and safe `token_ids`; each change records 
 {
   "db": "app/main",
   "operation": "user_delete",
-  "payload": {"user_id": "f9c1b3a9e2a84f9aa0bdb88e8c12f001", "status_reason": "user requested deletion"}
+  "payload": {
+    "user_id": "f9c1b3a9e2a84f9aa0bdb88e8c12f001",
+    "status_reason": "user requested deletion"
+  }
 }
 ```
 
@@ -4417,13 +4097,13 @@ The response contains `revoked_count` and safe `token_ids`; each change records 
 
 File operations store metadata for files or objects your application uploads elsewhere, in `__kdb_files`.
 
-> **Kokoadb does not touch bytes.** It does not upload, download, stream, move, or delete actual files. Object cleanup remains the application's responsibility.
+> **KDB does not touch bytes.** It does not upload, download, stream, move, or delete actual files. Object cleanup remains the application's responsibility.
 
 **Rules**
 
 - File ids default to dashless UUIDv4. Caller-provided ids may be any non-empty string; the value is trimmed and otherwise preserved.
-- `uploaded_at` is when the app/object store received the file. If omitted, Kokoadb sets it to server UTC now.
-- `created_at` is when the metadata row was registered in Kokoadb.
+- `uploaded_at` is when the app/object store received the file. If omitted, KDB sets it to server UTC now.
+- `created_at` is when the metadata row was registered in KDB.
 - `owner_type` + `owner_id` are optional generic attachment fields, e.g. `user` + `user_123`, or `invoice` + `inv_001`.
 - `file_delete` soft-deletes by setting `status=deleted` and `deleted_at`; `purge: true` hard-deletes the metadata row only.
 - Deleted file metadata is hidden from `file_get`, `file_query`, and `get_data_count`. A later `file_delete` with `purge: true` may still permanently remove the hidden row.
@@ -4457,7 +4137,11 @@ File operations store metadata for files or objects your application uploads els
 Returns `item: null` when the id does not exist or was soft-deleted.
 
 ```json
-{ "db": "app/main", "operation": "file_get", "payload": {"id": "f9c1b3a9e2a84f9aa0bdb88e8c12f001"} }
+{
+  "db": "app/main",
+  "operation": "file_get",
+  "payload": {"id": "f9c1b3a9e2a84f9aa0bdb88e8c12f001"}
+}
 ```
 
 ### `file_query`
@@ -4495,7 +4179,13 @@ List all files attached to a user:
 {
   "db": "app/main",
   "operation": "file_query",
-  "payload": {"owner_type": "user", "owner_id": "u123", "status": "active", "page": 1, "per_page": 25}
+  "payload": {
+    "owner_type": "user",
+    "owner_id": "u123",
+    "status": "active",
+    "page": 1,
+    "per_page": 25
+  }
 }
 ```
 
@@ -4542,19 +4232,26 @@ Query nested metadata and an array value:
 **Required:** `id`. **Optional:** `purge`.
 
 ```json
-{ "db": "app/main", "operation": "file_delete", "payload": {"id": "f9c1b3a9e2a84f9aa0bdb88e8c12f001"} }
+{
+  "db": "app/main",
+  "operation": "file_delete",
+  "payload": {"id": "f9c1b3a9e2a84f9aa0bdb88e8c12f001"}
+}
 ```
 
 ```json
-{ "db": "app/main", "operation": "file_delete", "payload": {"id": "f9c1b3a9e2a84f9aa0bdb88e8c12f001", "purge": true} }
+{
+  "db": "app/main",
+  "operation": "file_delete",
+  "payload": {"id": "f9c1b3a9e2a84f9aa0bdb88e8c12f001", "purge": true}
+}
 ```
 
 The default soft delete preserves the metadata row for retention or recovery purposes but removes it from normal reads and counts. `purge: true` hard-deletes the metadata row, including a row that was already soft-deleted. Neither mode deletes the actual file bytes from the application-managed storage backend.
 
 ---
 
-
-## Metrics events
+## Metrics
 
 A lightweight event store for product and SaaS metrics: ingest events, then aggregate them into bucketed, grouped, labeled result sets.
 
@@ -4669,11 +4366,25 @@ Enabled by default with `KOKOADB_METRIC_EVENTS_CACHE_TTL_SECS=30`. `metrics_inge
       "dimensions.status": {"$gte": 200}
     },
     "group_by": [
-      {"field": "dimensions.endpoint", "alias": "endpoint", "label": "Endpoint"}
+      {
+        "field": "dimensions.endpoint",
+        "alias": "endpoint",
+        "label": "Endpoint"
+      }
     ],
     "metrics": [
-      {"op": "count", "field": "*", "alias": "requests", "label": "Requests"},
-      {"op": "avg", "field": "dimensions.duration_ms", "alias": "avg_duration_ms", "label": "Avg duration"}
+      {
+        "op": "count",
+        "field": "*",
+        "alias": "requests",
+        "label": "Requests"
+      },
+      {
+        "op": "avg",
+        "field": "dimensions.duration_ms",
+        "alias": "avg_duration_ms",
+        "label": "Avg duration"
+      }
     ],
     "sort": "bucket asc, requests desc"
   }
@@ -4694,8 +4405,15 @@ Enabled by default with `KOKOADB_METRIC_EVENTS_CACHE_TTL_SECS=30`. `metrics_inge
         "end": "2026-06-14T23:59:59.999Z",
         "interval": "hour",
         "labels": {
-          "groups": {"bucket": "Bucket", "bucket_label": "Bucket Label", "endpoint": "Endpoint"},
-          "metrics": {"requests": "Requests", "avg_duration_ms": "Avg duration"}
+          "groups": {
+            "bucket": "Bucket",
+            "bucket_label": "Bucket Label",
+            "endpoint": "Endpoint"
+          },
+          "metrics": {
+            "requests": "Requests",
+            "avg_duration_ms": "Avg duration"
+          }
         },
         "count": 1,
         "items": [
@@ -4728,14 +4446,28 @@ Run several independent metric queries in one request. Each entry needs its own 
         "event": "api.request",
         "range": "24h",
         "interval": "hour",
-        "metrics": [{"op": "count", "field": "*", "alias": "requests", "label": "Requests"}]
+        "metrics": [
+          {
+            "op": "count",
+            "field": "*",
+            "alias": "requests",
+            "label": "Requests"
+          }
+        ]
       },
       {
         "alias": "signups",
         "event": "user.signup",
         "range": "7d",
         "interval": "day",
-        "metrics": [{"op": "count", "field": "*", "alias": "signups", "label": "Signups"}]
+        "metrics": [
+          {
+            "op": "count",
+            "field": "*",
+            "alias": "signups",
+            "label": "Signups"
+          }
+        ]
       }
     ]
   }
@@ -4751,20 +4483,39 @@ Lists discovered event names and dimension paths.
 Catalog row shapes:
 
 ```json
-{"type": "event", "name": "name", "value": "api.request"}
-{"type": "dimension", "name": "api.request", "value": "dimensions.endpoint"}
+{
+  "type": "event",
+  "name": "name",
+  "value": "api.request"
+}
+```
+
+```json
+{
+  "type": "dimension",
+  "name": "api.request",
+  "value": "dimensions.endpoint"
+}
 ```
 
 List event names:
 
 ```json
-{ "db": "app/main", "operation": "metrics_catalog", "payload": {"type": "event"} }
+{
+  "db": "app/main",
+  "operation": "metrics_catalog",
+  "payload": {"type": "event"}
+}
 ```
 
 List dimensions for one event:
 
 ```json
-{ "db": "app/main", "operation": "metrics_catalog", "payload": {"type": "dimension", "name": "api.request"} }
+{
+  "db": "app/main",
+  "operation": "metrics_catalog",
+  "payload": {"type": "dimension", "name": "api.request"}
+}
 ```
 
 ---
@@ -4815,50 +4566,385 @@ Returns schema columns for one user-created table. **Required:** `table`. Exclud
 This is the safe schema-inspection operation, since `sql_execute` blocks arbitrary `PRAGMA`.
 
 ```json
-{ "db": "myapp/main", "operation": "sql_get_table_schema", "payload": {"table": "customers"} }
+{
+  "db": "myapp/main",
+  "operation": "sql_get_table_schema",
+  "payload": {"table": "customers"}
+}
+```
+
+### PostgreSQL wire protocol
+
+KDB can run **SQLite SQL over the PostgreSQL wire protocol** on a separate TCP listener. Use it to browse user-created tables, inspect their schema, or run read-only queries in tools such as DBeaver and `psql`. The PostgreSQL protocol handles the connection; SQLite still evaluates the SQL. For writes and supported DDL, use [`sql_execute`](#sql_execute) over HTTP.
+
+#### Enable the listener
+
+The listener is off by default. For local use, set the following and restart the service:
+
+```dotenv
+KOKOADB_SQL_BIND=127.0.0.1:6544
+KOKOADB_SQL_PASSWORD=<separate-strong-password>
+```
+
+Leave `KOKOADB_SQL_BIND` empty to disable the listener. The SQL password is independent of the HTTP access key and grants read access to user-created tables in **any existing user database on the instance**.
+
+#### Connect from DBeaver or another SQL client
+
+In DBeaver, select the **PostgreSQL** driver. Set host to `127.0.0.1`, port to `6544`, username to `kokoa`, and password to the value of `KOKOADB_SQL_PASSWORD`. The **Database** field takes the existing KDB database path without a `.db` suffix, for example `tenant/app.main`. Leave **Show all databases** off and use auto-commit mode. Disable SSL only for this TLS-free loopback example.
+
+If you connect by URL, encode slashes in the database name. The JDBC URL for this example is `jdbc:postgresql://127.0.0.1:6544/tenant%2Fapp.main`. To copy a database-specific JDBC URL or PostgreSQL URI without its password, open the database in the Admin UI and go to **Admin > External SQL**.
+
+From a terminal, use `psql` and enter the SQL password at the prompt:
+
+```bash
+psql -W 'postgresql://kokoa@127.0.0.1:6544/tenant%2Fapp.main?sslmode=disable'
+```
+
+User tables and columns appear under the synthetic `public` schema. If the database contains a user table named `customers`, try:
+
+```sql
+SELECT id, email FROM public.customers ORDER BY id LIMIT 100;
+```
+
+#### Compatibility and limits
+
+- Supports read-only SQLite `SELECT`, `WITH`, and `EXPLAIN` queries, prepared statements with positional parameters such as `$1`, and basic table, column, and primary-key metadata.
+- Does not support PostgreSQL-specific SQL, write statements, DDL, explicit transactions, or the full PostgreSQL system catalog. Internal KDB tables are not exposed, and connecting to an unknown database does not create it.
+- Statements are limited to 64 KiB. Results exceeding 10,000 rows or 8 MiB return an error rather than being silently truncated. Use `LIMIT`, narrower filters, and fewer columns for large result sets. The listener uses `KOKOADB_OPERATION_TIMEOUT_MS` for query timeouts.
+
+#### Remote and Docker access
+
+For remote access, either forward the loopback TCP port over SSH or set `KOKOADB_SQL_TLS_CERT` and `KOKOADB_SQL_TLS_KEY` to PEM files and configure clients to verify the certificate and hostname. Both files are required for a non-loopback bind. TLS is required on all connections when a certificate and key are configured.
+
+For direct TCP access to a Docker deployment, bind to a non-loopback address inside the container, mount the TLS files, and publish the SQL port separately from the HTTP port. Publishing a port does not expose a listener bound to the container's loopback interface. Use the published host and port, or your tunnel's forwarded address, in the client connection settings.
+
+---
+
+## Import, export, and jobs
+
+Imports and exports run as background jobs: they return a `job_id` immediately and you track them with [job control](#job-control). The presigned-URL helpers move files to and from S3 without KDB proxying the bytes.
+
+### `import_jsonl`
+
+Creates a background job that streams newline-delimited JSON into one namespace in bounded batches. Use it instead of `insert` for large files, resumable ingestion, S3 sources, or migrations needing conflict and field-cleanup policies.
+
+The gateway records the job and returns immediately. Background workers claim it through `__kdb_jobs`, persist progress after each batch, and allow another worker to continue a resumable failed job from its recorded line/byte offset.
+
+**Requirements**
+
+- One concrete top-level `namespace`, which may be created by the import.
+- `source_path` is required.
+- Every decompressed line must be one valid UTF-8 JSON object.
+- Supported sources: local `.jsonl`, local `.jsonl.zst`, `s3://….jsonl`, `s3://….jsonl.zst`.
+
+**Options**
+
+| Property | Type | Default | Description |
+|---|---|---|---|
+| `source_path` | string | **Required** | Local path or `s3://bucket/key`. Compression detected from `.zst`. |
+| `source_hash` | string | S3 metadata when present | Caller-provided source identity for duplicate-job detection. For S3, also validated against `x-amz-meta-source-hash`; local imports treat it as a caller-supplied identity. |
+| `on_conflict` | string | `error` | `_id` conflict policy: `error`, `skip`, `replace`, or `merge`. |
+| `ignore_input_id` | bool | `false` | Removes incoming `_id` and `id`, then generates a new `_id`. `_key` remains ordinary data. |
+| `drop_keys` | string[] | `[]` | Removes named top-level or dot-path fields before persistence. `_id` cannot be dropped this way. |
+| `allow_system_timestamps` | bool | `false` | Accepts imported `_created_at` / `_modified_at`. If only `_created_at` exists, it is also used as `_modified_at`. |
+| `batch_size` | int | `500` | Documents per committed batch, clamped to `1..10000`. |
+| `resumable` | bool | `false` | Allows a failed job to be reopened with `continue_job`. |
+
+If a source hash matches an equivalent active or completed import for the same namespace **and** the same import options, KDB returns the existing job with `deduped: true` instead of enqueuing a duplicate.
+
+#### Import a local file
+
+```json
+{
+  "db": "myapp/main",
+  "operation": "import_jsonl",
+  "namespace": "users",
+  "payload": {
+    "source_path": "/data/imports/users.jsonl",
+    "on_conflict": "merge",
+    "batch_size": 1000,
+    "resumable": true
+  }
+}
+```
+
+#### Import a compressed S3 migration
+
+```json
+{
+  "db": "myapp/main",
+  "operation": "import_jsonl",
+  "namespace": "users",
+  "payload": {
+    "source_path": "s3://migration-bucket/exports/users.jsonl.zst",
+    "source_hash": "upload-2026-08-07-users-v3",
+    "on_conflict": "replace",
+    "ignore_input_id": false,
+    "drop_keys": ["legacy.password", "temporary_flag"],
+    "allow_system_timestamps": true,
+    "batch_size": 2000,
+    "resumable": true
+  }
+}
+```
+
+#### Response
+
+```json
+{
+  "status": "success",
+  "data": {
+    "job_id": "17ed650141934293b15200810a0d83f3",
+    "status": "queued",
+    "namespace": "users",
+    "source_path": "/data/imports/users.jsonl",
+    "on_conflict": "merge",
+    "ignore_input_id": false,
+    "allow_system_timestamps": false,
+    "batch_size": 1000,
+    "resumable": true
+  }
+}
+```
+
+Use `get_job` to inspect progress, `continue_job` to reopen a resumable failed import, `abort_job` to make it terminal.
+
+---
+
+### Browser upload to S3
+
+`create_import_upload_url` creates a short-lived presigned S3 `PUT` request for an import source. Available only when `KOKOADB_STORAGE_MODE=s3`. It is authenticated like every gateway operation and does **not** create, open, or modify the selected database.
+
+The Admin UI uses this to upload a local `.jsonl` or `.jsonl.zst` directly to S3. KDB signs the upload but never proxies or buffers the file, so browser memory and request-size limits do not grow with the import file.
+
+```json
+{
+  "db": "myapp/main",
+  "operation": "create_import_upload_url",
+  "payload": {
+    "filename": "users.jsonl.zst",
+    "content_type": "application/zstd",
+    "source_hash": "migration-users-v4",
+    "expires_in": 900
+  }
+}
+```
+
+| Property | Type | Default | Description |
+|---|---|---|---|
+| `filename` | string | **Required** | Plain filename ending in `.jsonl` or `.jsonl.zst`. Paths and unsafe characters are rejected. |
+| `content_type` | string | `application/x-ndjson` | Bound into the signed request. Use `application/zstd` for compressed input. |
+| `source_hash` | string | empty | Written as `x-amz-meta-source-hash`; pass the same value to `import_jsonl` for deduplication and validation. |
+| `expires_in` | int | `900` | URL lifetime in seconds, clamped to `60..3600`. |
+
+```json
+{
+  "status": "success",
+  "data": {
+    "upload_url": "https://bucket.s3.amazonaws.com/...signed-query...",
+    "source_path": "s3://bucket/data/kokoadb/data/imports/myapp/main/7c.../users.jsonl.zst",
+    "filename": "users.jsonl.zst",
+    "method": "PUT",
+    "required_headers": {
+      "content-type": "application/zstd",
+      "x-amz-meta-source-hash": "migration-users-v4"
+    },
+    "expires_in": 900,
+    "expires_at": "2026-09-05T14:15:00Z"
+  }
+}
+```
+
+Upload the bytes to `upload_url` with the returned method and **every** `required_headers` entry. After S3 returns success, submit `import_jsonl` with the returned `source_path`.
+
+> **Never send the presigned URL back as `source_path`.** The URL is a temporary bearer credential; `source_path` is the stable object URI.
+
+The bucket must allow browser CORS for the Admin UI origin — at minimum `PUT` plus the `content-type` and `x-amz-meta-source-hash` request headers:
+
+```json
+[
+  {
+    "AllowedOrigins": ["https://kokoa-admin.example.com"],
+    "AllowedMethods": ["PUT"],
+    "AllowedHeaders": ["content-type", "x-amz-meta-source-hash"],
+    "ExposeHeaders": ["etag"],
+    "MaxAgeSeconds": 3600
+  }
+]
+```
+
+Use the exact production Admin UI origin instead of `*`. KDB's S3 credentials need `s3:PutObject` for the configured upload prefix and `s3:GetObject` so the import worker can read the uploaded object.
+
+---
+
+### `export_jsonl`
+
+Creates a background job that queries documents and writes newline-delimited JSON in bounded parts before finalizing one output object. Use it for data portability, migrations, analytics handoff, offline processing, and large downloads that must not block the gateway.
+
+**Scope and output**
+
+- Select one namespace with a string, several with an array, or all with `namespace: "*"` / `scope: "all"`.
+- If `target_path` is omitted, KDB generates a path under the configured export destination.
+- A local target writes to local storage; an `s3://bucket/prefix/object` target uses configured S3 credentials.
+- `compress: true` produces `.jsonl.zst`; `false` produces `.jsonl`.
+
+**Options**
+
+| Property | Type | Default | Description |
+|---|---|---|---|
+| `target_path` | string | Generated | Local path or S3 URI. The canonical extension is added when needed. |
+| `compress` | bool | `true` | Zstandard-compressed JSONL. |
+| `include_system_timestamps` | bool | `true` | Includes `_created_at` / `_modified_at` in each object. |
+| `filter` | object | `{}` | Filter applied to the export source. |
+| `sort` | string \| object | `_created_at DESC` | Stable export order; dot paths supported. |
+| `limit` | int | Unlimited | Maximum documents to export. |
+| `offset` | int | `0` | Starting offset. |
+| `fields` | string[] | All | Include projection. `_id` retained. |
+| `exclude_fields` | string[] | `[]` | Exclude projection. `_id` retained. |
+| `include_archive` | bool | `false` | Exports live and archived. |
+| `archive_only` | bool | `false` | Exports archived only. Cannot combine with `include_archive: true`. |
+
+`page` and `per_page` are accepted for shape compatibility, but execution uses `limit` and `offset` — use those for deterministic exports.
+
+```json
+{
+  "db": "myapp/main",
+  "operation": "export_jsonl",
+  "namespace": "users",
+  "payload": {
+    "filter": {"status": "active"},
+    "sort": "_created_at asc",
+    "fields": ["_id", "email", "name"],
+    "compress": true,
+    "include_system_timestamps": true
+  }
+}
+```
+
+Export archive data to S3:
+
+```json
+{
+  "db": "myapp/main",
+  "operation": "export_jsonl",
+  "namespace": "users",
+  "payload": {
+    "target_path": "s3://exports-bucket/kokoa/users-archive",
+    "archive_only": true,
+    "sort": "_created_at asc",
+    "limit": 1000000,
+    "offset": 0,
+    "exclude_fields": ["password", "ssn"],
+    "compress": true
+  }
+}
+```
+
+```json
+{
+  "status": "success",
+  "data": {
+    "job_id": "dd21d1525b4544c4b70916572dcb30ea",
+    "status": "queued",
+    "target_path": "/data/exports/20260807T120000Z__myapp_main.jsonl.zst",
+    "compress": true,
+    "include_system_timestamps": true
+  }
+}
 ```
 
 ---
 
-## Search & Indexes 
+### Presigned downloads
 
-### Manual indexes
+`create_download_url` returns a short-lived presigned S3 `GET` URL for a completed artifact **already known to KDB**. It never accepts an arbitrary object path, which keeps the gateway from becoming a general-purpose signer for unrelated bucket objects.
 
-| Operation | Required | Optional |
+| `type` | Required selector | Resolution rule |
 |---|---|---|
-| `create_index` | `index_path` | `index_name` |
-| `drop_index` | `index_name` or `index_path` | — |
-| `list_indexes` | — | — |
-
-Kokoadb also indexes automatically: query heatmaps identify frequently filtered or sorted JSON paths and create bounded expression indexes without intervention. Manual indexes complement that for paths you already know are hot.
+| `export` | `job_id` | Must be an existing completed `export_jsonl` job whose final target is on S3. |
+| `backup` | `backup_id` | Must exist in `__kdb_backup_catalog` with an S3 artifact path. |
+| `snapshot` | `snapshot_id` or `latest: true` | Must exist in the database's current remote manifest. The immutable versioned object is signed. |
 
 ```json
-{ "db": "myapp/main", "operation": "create_index", "payload": {"index_path": "profile.email"} }
+{
+  "db": "myapp/main",
+  "operation": "create_download_url",
+  "payload": {
+    "type": "export",
+    "job_id": "17ed650141934293b15200810a0d83f3",
+    "expires_in": 300
+  }
+}
 ```
 
-### Full-text search
+```json
+{
+  "db": "myapp/main",
+  "operation": "create_download_url",
+  "payload": {
+    "type": "backup",
+    "backup_id": "565bcaf177fc49198a534a0c5c95330c"
+  }
+}
+```
 
-FTS uses SQLite FTS5 over **live documents only**.
+```json
+{
+  "db": "myapp/main",
+  "operation": "create_download_url",
+  "payload": {"type": "snapshot", "latest": true}
+}
+```
+
+`snapshot_id` and `latest: true` are mutually exclusive. `expires_in` defaults to `300` seconds, clamped to `60..3600`.
+
+```json
+{
+  "status": "success",
+  "data": {
+    "type": "export",
+    "artifact_id": "17ed650141934293b15200810a0d83f3",
+    "download_url": "https://bucket.s3.amazonaws.com/...signed-query...",
+    "source_path": "s3://bucket/exports/users.jsonl.zst",
+    "filename": "users.jsonl.zst",
+    "content_type": "application/zstd",
+    "size_bytes": 18432000,
+    "expires_in": 300,
+    "expires_at": "2026-09-05T14:05:00Z"
+  }
+}
+```
+
+Before signing, KDB performs an S3 `HEAD` to confirm the resolved object exists and to return its actual size and stored content type. The URL forces browser download disposition and should be treated as a temporary bearer credential.
+
+> Local exports and backups are **rejected** by this S3-only first version.
+
+---
+
+### Job control
+
+All background work shares one job system and these four operations.
 
 | Operation | Required | Optional | Purpose |
 |---|---|---|---|
-| `enable_fts_index` | — | `enable` (default `true`) | Toggles the database-level FTS accessibility flag only. |
-| `reindex_fts` | — | — | Enqueues an async rebuild/backfill job. |
-| `drop_fts_index` | — | — | Enqueues an async drop job. |
+| `get_job` | `job_id` | `job_type` | Read one job row. |
+| `list_jobs` | — | `job_type`, `status`, `limit`, `offset` | List jobs with filters. |
+| `continue_job` | `job_id` | `job_type` | Resume or retry a resumable or failed job. |
+| `abort_job` | `job_id` | `job_type` | Abort a running or queued job and release its lease. |
 
-**Getting FTS working**
+```json
+{
+  "db": "myapp/main",
+  "operation": "list_jobs",
+  "payload": {"job_type": "import_jsonl", "status": "failed"}
+}
+```
 
-1. `enable_fts_index` with `enable: true` for the database.
-2. `reindex_fts` to create and populate the index. Track it with `get_job`.
-3. Run `query` with `payload.search`.
-
-Querying without both steps fails. See [full-text query](#full-text-query) for search syntax, scoring, and constraints.
+Terminal import/export job history is retained for `KOKOADB_JOB_RETENTION_DAYS` (default 30).
 
 ---
 
-
-
-## Namespace lifecycle
+## Namespace management
 
 ### `list_namespaces`
 
@@ -4883,7 +4969,11 @@ Includes:
 - `generated_at` in UTC RFC3339
 
 ```json
-{ "db": "app/main", "operation": "get_data_count", "payload": {} }
+{
+  "db": "app/main",
+  "operation": "get_data_count",
+  "payload": {}
+}
 ```
 
 ```json
@@ -4910,7 +5000,13 @@ Includes:
       "total": 8420,
       "active": 7901,
       "inactive": 231,
-      "statuses": {"active": 7901, "inactive": 231, "suspended": 76, "banned": 12, "deleted": 200}
+      "statuses": {
+        "active": 7901,
+        "inactive": 231,
+        "suspended": 76,
+        "banned": 12,
+        "deleted": 200
+      }
     },
     "files": {
       "total": 32190,
@@ -4920,7 +5016,11 @@ Includes:
       "statuses": {"active": 31780, "deleted": 410}
     },
     "metrics": {"events": 4821040},
-    "tables": {"count": 1, "total_rows": 72120, "items": [{"name": "orders_sql", "rows": 72120}]},
+    "tables": {
+      "count": 1,
+      "total_rows": 72120,
+      "items": [{"name": "orders_sql", "rows": 72120}]
+    },
     "generated_at": "2026-08-28T15:30:12.421Z"
   }
 }
@@ -4967,7 +5067,7 @@ Renames a namespace across live **and** archive data.
 
 ---
 
-## Database operations
+## Database management
 
 ### `create_db`
 
@@ -5061,6 +5161,29 @@ These are **global** operations — omit `db`.
 | `list_dbs` | Databases currently loaded/open by this instance. |
 | `list_all_dbs` | All known databases. `local` mode scans the filesystem; `s3` mode unions loaded + local + remote manifests. |
 
+`list_all_dbs` discovers databases without opening SQLite connections or downloading database files. Each item includes `loaded`, `on_local`, `on_s3`, and `local_size_bytes`. The size comes from the local `.db` file's metadata and excludes WAL and SHM sidecars. It is `null` when no local file is present, including for S3-only databases.
+
+### Instance storage
+
+Open **System Admin → Storage** in the console to inspect the current instance. The read-only gateway operation takes no database or payload options and uses the normal gateway access controls.
+
+```json
+{
+  "operation": "system_get_storage_info",
+  "payload": {}
+}
+```
+
+| Response field | Description |
+|---|---|
+| `mode` | `local` or `s3`. |
+| `local_data_dir` | Server-side data path, resolved relative to the process working directory when needed. |
+| `local_size_bytes` | Sum of file lengths under that directory, including SQLite sidecars and any backups or exports stored there. Nested symlinks are skipped. A missing directory returns `0`. |
+| `local_size_error` | Scan error, if any. On error the size is `null`. |
+| `s3` | `null` in local mode. In S3 mode, reports `uri` (bucket and prefix), `region`, `topology` (`single` or `multi`), `replication_mode` (`sync` or `async`), and `remote_sync_interval_secs` (`null` when polling is off). |
+
+The size is measured on request from filesystem metadata. The operation does not open databases or contact S3. Topology and polling describe this instance's configuration.
+
 ### System catalog
 
 The system catalog lives at `${KOKOADB_DATA_DIR}/__kdb_system.db` and is always available; live discovery remains the fallback during refreshes.
@@ -5079,15 +5202,50 @@ The background reaper cadence also snapshots active databases into the catalog. 
 
 Service startup, listener failures, background worker errors, and accepted-write failures emit structured JSON to stderr and are recorded in the catalog when available. Omit `db` on `system_list_db_events` to include instance-wide events such as `service.started` and `reaper.failed`. Supply `db` to see events scoped to that database, such as a queued write failure.
 
-Rust panics emit a `service.panic` JSON event to stderr and retain Rust's normal panic output. For an out-of-memory kill, a forced stop, or a host failure, use the container runtime's logs and exit status since Kokoa may have no opportunity to emit an event.
+Rust panics emit a `service.panic` JSON event to stderr and retain Rust's normal panic output. For an out-of-memory kill, a forced stop, or a host failure, use the container runtime's logs and exit status since KDB may have no opportunity to emit an event.
 
 ```json
-{ "operation": "system_get_inventory", "payload": {"limit": 100, "offset": 0} }
-{ "operation": "system_refresh_inventory", "payload": {} }
-{ "operation": "purge_system_db", "payload": {} }
-{ "db": "app/main", "operation": "system_get_db_status", "payload": {} }
-{ "db": "app/main", "operation": "system_query_db_stats", "payload": {"limit": 100} }
-{ "operation": "system_list_db_events", "payload": {"limit": 50} }
+{
+  "operation": "system_get_inventory",
+  "payload": {"limit": 100, "offset": 0}
+}
+```
+
+```json
+{
+  "operation": "system_refresh_inventory",
+  "payload": {}
+}
+```
+
+```json
+{
+  "operation": "purge_system_db",
+  "payload": {}
+}
+```
+
+```json
+{
+  "db": "app/main",
+  "operation": "system_get_db_status",
+  "payload": {}
+}
+```
+
+```json
+{
+  "db": "app/main",
+  "operation": "system_query_db_stats",
+  "payload": {"limit": 100}
+}
+```
+
+```json
+{
+  "operation": "system_list_db_events",
+  "payload": {"limit": 50}
+}
 ```
 
 ### Runtime statistics
@@ -5103,7 +5261,10 @@ Rust panics emit a `service.panic` JSON event to stderr and retain Rust's normal
 Both `system_memory` and `get_system_stats` also return `data.memory_breakdown`. Use it to investigate process-memory growth without changing cache settings, closing databases, or resetting counters:
 
 ```json
-{"operation": "system_memory", "payload": {}}
+{
+  "operation": "system_memory",
+  "payload": {}
+}
 ```
 
 | Breakdown field | Measurement |
@@ -5132,7 +5293,7 @@ The breakdown is diagnostic accounting, not a heap profiler or memory limit. JSO
 
 | Operation | Required | Purpose |
 |---|---|---|
-| `get_system_config` | `db` | Returns `__kdb_system_config` rows for the current database. |
+| `get_system_config` | `db` | Returns `__kdb_system_config` rows for the current database and password-free `data.sql_connection` listener details (`null` if disabled). |
 | `get_db_stats` | `db` | Live in-memory counters: `requests_total`, `reads_total`, `writes_total`, `errors_total`, `in_flight`, `last_accessed_at`. |
 | `snapshot_db_stats` | `db` | Writes one snapshot row into `__kdb_db_stats_rollups`. |
 | `query_db_stats` | `db` | Query snapshots. Optional `start`, `end` (RFC3339), `limit` (default 100, max 1000). |
@@ -5159,7 +5320,7 @@ Snapshots record **cumulative totals** — calculate interval activity by diffin
 
 `KOKOADB_*` is the supported configuration prefix.
 
-Kokoadb exposes deployment choices, API semantics, retention, and bounded resource controls. Low-level worker thresholds use internal defaults selected by `KOKOADB_RUNTIME_PROFILE`.
+KDB exposes deployment choices, API semantics, retention, and bounded resource controls. Low-level worker thresholds use internal defaults selected by `KOKOADB_RUNTIME_PROFILE`.
 
 **Always enabled:** SQL execution, FTS capability, metric events, auto-indexing, JSONB storage, the system catalog, safe hydration, temporary-file cleanup, and background job workers. Per-database `fts_enabled` still controls whether a specific database can be searched.
 
@@ -5177,8 +5338,12 @@ Kokoadb exposes deployment choices, API semantics, retention, and bounded resour
 | `KOKOADB_ADMIN_UI_ENABLED` | `true` | Serve the bundled SPA at `${BASE_PATH}/admin/`. |
 | `KOKOADB_DOCS_ENABLED` | `true` | Serve rendered Markdown at `${BASE_PATH}/doc`. |
 | `KOKOADB_DOCS_FILE` | `DOCUMENTATION.md` | Markdown source rendered by `/doc`. |
+| `KOKOADB_SQL_BIND` | empty | Read-only SQL wire listener address (IP:port). Empty disables it. |
+| `KOKOADB_SQL_PASSWORD` | empty | Separate password for SQL wire user `kokoa`. Required when the listener is enabled. |
+| `KOKOADB_SQL_TLS_CERT` | empty | TLS certificate chain PEM file. Required with the key for non-loopback listeners. |
+| `KOKOADB_SQL_TLS_KEY` | empty | TLS private key PEM file. Required with the certificate for non-loopback listeners. |
 
-Kokoadb fails at startup when `KOKOADB_AUTH_MODE` is invalid, or when `access_key` mode has no key.
+KDB fails at startup when `KOKOADB_AUTH_MODE` is invalid, or when `access_key` mode has no key.
 
 ### Storage and S3
 
@@ -5223,7 +5388,7 @@ Kokoadb fails at startup when `KOKOADB_AUTH_MODE` is invalid, or when `access_ke
 
 Writer leases, WAL segment size, flush cadence, safe hydrate, integrity checks, snapshot count cap, and temporary-artifact cleanup use fixed safe defaults.
 
-> Prefer `single` topology when only one Kokoadb process serves the S3 prefix — it avoids continuous manifest `GET` requests.
+> Prefer `single` topology when only one KDB process serves the S3 prefix — it avoids continuous manifest `GET` requests.
 
 ### Reads, writes, and responses
 
@@ -5232,6 +5397,7 @@ Writer leases, WAL segment size, flush cadence, safe hydrate, integrity checks, 
 | `KOKOADB_CACHE_TTL_SECS` | `60` | Default read-cache TTL; `0` disables the read cache. |
 | `KOKOADB_WRITE_MODE` | `committed` | `direct` bypasses the coordinator; `committed` waits; `accepted` queues and acknowledges. `payload.commit` overrides committed vs accepted. |
 | `KOKOADB_QUERY_DEFAULT_LIMIT` | `50` | Default query and per-lookup limit. |
+| `KOKOADB_FTS_DEFAULT_ENABLED` | `true` | Build and enable FTS5 on database creation. Set to `false` for manual setup with `reindex_fts`. Does not affect existing databases. |
 | `KOKOADB_QUERY_MULTI_MAX_QUERIES` | `20` | Maximum child queries in one `multi_query`. |
 | `KOKOADB_QUERY_LOOKUP_MAX_DEPTH` | `3` | Maximum nested lookup depth. |
 | `KOKOADB_QUERY_LOOKUP_UNCAPPED_OVERRIDE_ENABLED` | `false` | Allows a request to override lookup depth beyond the configured cap. |
@@ -5321,7 +5487,7 @@ docker run -d \
   kokoadb
 ```
 
-Binding to `127.0.0.1` keeps Kokoadb private to the host so a reverse proxy — Caddy, Nginx, Traefik — can terminate HTTPS publicly.
+Binding to `127.0.0.1` keeps KDB private to the host so a reverse proxy — Caddy, Nginx, Traefik — can terminate HTTPS publicly.
 
 ### Docker Compose
 
@@ -5343,10 +5509,14 @@ curl http://localhost:6543/_/kdb/ping
 curl -X POST http://localhost:6543/_/kdb/gateway \
   -H 'content-type: application/json' \
   -H 'x-access-key: change-me' \
-  -d '{"db":"app/main","operation":"create_db","payload":{}}'
+  -d '{
+    "db": "app/main",
+    "operation": "create_db",
+    "payload": {}
+  }'
 ```
 
-Open the Admin UI at `http://localhost:6543/_/kdb/admin/`. When auth is enabled, use `kongodb` as the browser prompt username and your `KOKOADB_ACCESS_KEY` as the password.
+Open the Admin UI at `http://localhost:6543/_/kdb/admin/`. When auth is enabled, use `kokoadb` as the browser prompt username and your `KOKOADB_ACCESS_KEY` as the password.
 
 For production: replace `change-me`, review `KOKOADB_BASE_PATH`, and consider a host-mounted path if your backup tooling expects normal filesystem paths.
 
@@ -5390,117 +5560,657 @@ KOKOADB_S3_SECRET_KEY=...
 
 ## Cookbook
 
-Compact copy/paste requests. All examples use `db: "myapp/main"`; add the `X-Access-Key` header in authenticated deployments.
+Copy/paste requests, grouped by task. Examples use `db: "myapp/main"`; send them to `/gateway` with the `X-Access-Key` header in authenticated deployments.
 
 ### Documents
 
-```jsonl
-{ "db":"myapp/main", "operation":"insert", "namespace":"users", "payload":{"data":{"name":"Ada"}} }
-{ "db":"myapp/main", "operation":"insert", "namespace":"users", "payload":{"data":[{"name":"Ada"},{"name":"Bob"}],"unique_fields":["email"],"on_conflict":"skip"} }
-{ "db":"myapp/main", "operation":"update", "namespace":"users", "payload":{"data":{"_id":"u1","name":"Ada L"}} }
-{ "db":"myapp/main", "operation":"update", "namespace":"users", "payload":{"filter":{"_id":{"$in":["u1","u2"]}},"data":{"plan":"pro"}} }
-{ "db":"myapp/main", "operation":"update", "namespace":"users", "payload":{"replace":true,"data":{"_id":"u1","name":"Ada","plan":"pro"}} }
-{ "db":"myapp/main", "operation":"upsert", "namespace":"users", "payload":{"filter":{"email":{"$eq":"a@b.com"}},"insert_data":{"email":"a@b.com"},"update_data":{"last_seen":{"@now":true}}} }
-{ "db":"myapp/main", "operation":"query", "namespace":"*", "payload":{"filter":{"_id":{"$in":["u1","u2"]}},"fields":["name","email"]} }
-{ "db":"myapp/main", "operation":"query", "namespace":"users", "payload":{"filter":{"age":{"$gte":18}},"sort":"age desc","limit":20} }
-{ "db":"myapp/main", "operation":"query", "namespace":"users", "payload":{"search":"ada","limit":10} }
-{ "db":"myapp/main", "operation":"count", "namespace":"users", "payload":{"filter":{"status":{"$eq":"active"}}} }
-{ "db":"myapp/main", "operation":"aggregate", "namespace":"users", "payload":{"compute":{"total":{"$count":"*"},"avg_age":{"$avg":"age"}}} }
-{ "db":"myapp/main", "operation":"transaction", "payload":{"operations":[{"operation":"insert","namespace":"users","payload":{"data":{"_id":"u1","name":"Ada"}}},{"operation":"update","namespace":"users","payload":{"data":{"_id":"u1","plan":"pro"}}}]} }
+```jsonc
+// Insert one document
+{
+  "db": "myapp/main",
+  "operation": "insert",
+  "namespace": "users",
+  "payload": {"data": {"name": "Ada"}}
+}
+
+// Insert many with soft uniqueness on email
+{
+  "db": "myapp/main",
+  "operation": "insert",
+  "namespace": "users",
+  "payload": {
+    "data": [{"name": "Ada"}, {"name": "Bob"}],
+    "unique_fields": ["email"],
+    "on_conflict": "skip"
+  }
+}
+
+// Patch one document by id
+{
+  "db": "myapp/main",
+  "operation": "update",
+  "namespace": "users",
+  "payload": {"data": {"_id": "u1", "name": "Ada L"}}
+}
+
+// Apply one patch to several ids
+{
+  "db": "myapp/main",
+  "operation": "update",
+  "namespace": "users",
+  "payload": {
+    "filter": {"_id": {"$in": ["u1", "u2"]}},
+    "data": {"plan": "pro"}
+  }
+}
+
+// Replace a whole document
+{
+  "db": "myapp/main",
+  "operation": "update",
+  "namespace": "users",
+  "payload": {
+    "replace": true,
+    "data": {"_id": "u1", "name": "Ada", "plan": "pro"}
+  }
+}
+
+// Upsert by natural key
+{
+  "db": "myapp/main",
+  "operation": "upsert",
+  "namespace": "users",
+  "payload": {
+    "filter": {"email": {"$eq": "a@b.com"}},
+    "insert_data": {"email": "a@b.com"},
+    "update_data": {"last_seen": {"@now": true}}
+  }
+}
+
+// Read ids across all namespaces, projected
+{
+  "db": "myapp/main",
+  "operation": "query",
+  "namespace": "*",
+  "payload": {
+    "filter": {"_id": {"$in": ["u1", "u2"]}},
+    "fields": ["name", "email"]
+  }
+}
+
+// Filter, sort, limit
+{
+  "db": "myapp/main",
+  "operation": "query",
+  "namespace": "users",
+  "payload": {
+    "filter": {"age": {"$gte": 18}},
+    "sort": "age desc",
+    "limit": 20
+  }
+}
+
+// Full-text search
+{
+  "db": "myapp/main",
+  "operation": "query",
+  "namespace": "users",
+  "payload": {"search": "ada", "limit": 10}
+}
+
+// Count matches
+{
+  "db": "myapp/main",
+  "operation": "count",
+  "namespace": "users",
+  "payload": {"filter": {"status": {"$eq": "active"}}}
+}
+
+// Aggregate a namespace
+{
+  "db": "myapp/main",
+  "operation": "aggregate",
+  "namespace": "users",
+  "payload": {
+    "compute": {"total": {"$count": "*"}, "avg_age": {"$avg": "age"}}
+  }
+}
+
+// Atomic insert + update
+{
+  "db": "myapp/main",
+  "operation": "transaction",
+  "payload": {
+    "operations": [
+      {
+        "operation": "insert",
+        "namespace": "users",
+        "payload": {"data": {"_id": "u1", "name": "Ada"}}
+      },
+      {
+        "operation": "update",
+        "namespace": "users",
+        "payload": {"data": {"_id": "u1", "plan": "pro"}}
+      }
+    ]
+  }
+}
 ```
 
 ### Shorthand aliases
 
-```jsonl
-{ "db":"test/db02.main", "operation":"query::users", "payload":{} }
-{ "db":"test/db02.main", "operation":"query::*", "payload":{} }
-{ "db":"test/db02.main", "operation":"query::users,admins,teams", "payload":{} }
-{ "db":"test/db02.main", "operation":"query::users", "payload":{"search":"ada"} }
+```jsonc
+// One namespace
+{
+  "db": "test/db02.main",
+  "operation": "query::users",
+  "payload": {}
+}
+
+// All namespaces
+{
+  "db": "test/db02.main",
+  "operation": "query::*",
+  "payload": {}
+}
+
+// Several namespaces
+{
+  "db": "test/db02.main",
+  "operation": "query::users,admins,teams",
+  "payload": {}
+}
+
+// Shorthand with full-text search
+{
+  "db": "test/db02.main",
+  "operation": "query::users",
+  "payload": {"search": "ada"}
+}
 ```
 
 ### Lifecycle and archive
 
-```jsonl
-{ "db":"myapp/main", "operation":"delete", "payload":{"id":"u1"} }
-{ "db":"myapp/main", "operation":"delete", "namespace":"users", "payload":{"filter":{"status":{"$eq":"inactive"}},"max_docs":100} }
-{ "db":"myapp/main", "operation":"delete", "payload":{"ids":["u1","u2"]} }
-{ "db":"myapp/main", "operation":"drop_namespace", "namespace":"users", "payload":{"ttl_seconds":3600} }
-{ "db":"myapp/main", "operation":"set_ttl", "namespace":"users", "payload":{"ids":["u1"],"ttl_seconds":600,"expiry_behavior":"archive"} }
-{ "db":"myapp/main", "operation":"restore_archive", "payload":{"txn_id":"tx123","on_conflict":"skip"} }
-{ "db":"myapp/main", "operation":"purge_archive", "payload":{"txn_id":"tx123"} }
-{ "db":"myapp/main", "operation":"change_namespace", "payload":{"from_namespace":"users","to_namespace":"users_inactive","filter":{"status":{"$eq":"inactive"}}} }
-{ "db":"myapp/main", "operation":"list_transitions", "payload":{"status":"failed","per_page":50} }
-{ "db":"myapp/main", "operation":"retry_transition", "payload":{"transition_id":"transition_1"} }
+```jsonc
+// Soft-delete one id
+{
+  "db": "myapp/main",
+  "operation": "delete",
+  "payload": {"id": "u1"}
+}
+
+// Soft-delete by filter, capped
+{
+  "db": "myapp/main",
+  "operation": "delete",
+  "namespace": "users",
+  "payload": {"filter": {"status": {"$eq": "inactive"}}, "max_docs": 100}
+}
+
+// Soft-delete several ids
+{
+  "db": "myapp/main",
+  "operation": "delete",
+  "payload": {"ids": ["u1", "u2"]}
+}
+
+// Archive a whole namespace, keep archive for 1 hour
+{
+  "db": "myapp/main",
+  "operation": "drop_namespace",
+  "namespace": "users",
+  "payload": {"ttl_seconds": 3600}
+}
+
+// Expire a document in 10 minutes
+{
+  "db": "myapp/main",
+  "operation": "set_ttl",
+  "namespace": "users",
+  "payload": {
+    "ids": ["u1"],
+    "ttl_seconds": 600,
+    "expiry_behavior": "archive"
+  }
+}
+
+// Restore an archived delete
+{
+  "db": "myapp/main",
+  "operation": "restore_archive",
+  "payload": {"txn_id": "tx123", "on_conflict": "skip"}
+}
+
+// Purge an archived delete permanently
+{
+  "db": "myapp/main",
+  "operation": "purge_archive",
+  "payload": {"txn_id": "tx123"}
+}
+
+// Move matching documents to another namespace
+{
+  "db": "myapp/main",
+  "operation": "change_namespace",
+  "payload": {
+    "from_namespace": "users",
+    "to_namespace": "users_inactive",
+    "filter": {"status": {"$eq": "inactive"}}
+  }
+}
+
+// List failed lifecycle transitions
+{
+  "db": "myapp/main",
+  "operation": "list_transitions",
+  "payload": {"status": "failed", "per_page": 50}
+}
+
+// Retry a failed transition
+{
+  "db": "myapp/main",
+  "operation": "retry_transition",
+  "payload": {"transition_id": "transition_1"}
+}
 ```
 
 ### Stats, indexes, FTS
 
-```jsonl
-{ "db":"myapp/main", "operation":"list_namespaces", "payload":{} }
-{ "db":"myapp/main", "operation":"get_namespace_stats", "namespace":"users", "payload":{} }
-{ "db":"myapp/main", "operation":"get_data_count", "payload":{} }
-{ "db":"myapp/main", "operation":"get_system_config", "payload":{} }
-{ "db":"myapp/main", "operation":"recompute_stats", "payload":{} }
-{ "db":"myapp/main", "operation":"create_index", "payload":{"index_path":"profile.email"} }
-{ "db":"myapp/main", "operation":"drop_index", "payload":{"index_path":"profile.email"} }
-{ "db":"myapp/main", "operation":"list_indexes", "payload":{} }
-{ "db":"myapp/main", "operation":"enable_fts_index", "payload":{"enable":true} }
-{ "db":"myapp/main", "operation":"reindex_fts", "payload":{} }
-{ "db":"myapp/main", "operation":"drop_fts_index", "payload":{} }
+```jsonc
+// List namespaces
+{
+  "db": "myapp/main",
+  "operation": "list_namespaces",
+  "payload": {}
+}
+
+// Stats for one namespace
+{
+  "db": "myapp/main",
+  "operation": "get_namespace_stats",
+  "namespace": "users",
+  "payload": {}
+}
+
+// Exact data inventory
+{
+  "db": "myapp/main",
+  "operation": "get_data_count",
+  "payload": {}
+}
+
+// Per-database config
+{
+  "db": "myapp/main",
+  "operation": "get_system_config",
+  "payload": {}
+}
+
+// Rebuild namespace stats
+{
+  "db": "myapp/main",
+  "operation": "recompute_stats",
+  "payload": {}
+}
+
+// Create an index
+{
+  "db": "myapp/main",
+  "operation": "create_index",
+  "payload": {"index_path": "profile.email"}
+}
+
+// Drop an index
+{
+  "db": "myapp/main",
+  "operation": "drop_index",
+  "payload": {"index_path": "profile.email"}
+}
+
+// List indexes
+{
+  "db": "myapp/main",
+  "operation": "list_indexes",
+  "payload": {}
+}
+
+// Enable search access
+{
+  "db": "myapp/main",
+  "operation": "enable_fts_index",
+  "payload": {"enable": true}
+}
+
+// Build or rebuild the FTS index
+{
+  "db": "myapp/main",
+  "operation": "reindex_fts",
+  "payload": {}
+}
+
+// Drop the FTS index
+{
+  "db": "myapp/main",
+  "operation": "drop_fts_index",
+  "payload": {}
+}
 ```
 
 ### Database operations
 
-```jsonl
-{ "db":"myapp/main", "operation":"create_db", "payload":{} }
-{ "db":"myapp/main", "operation":"db_exists", "payload":{} }
-{ "operation":"list_commands", "payload":{} }
-{ "operation":"list_dbs", "payload":{} }
-{ "operation":"list_all_dbs", "payload":{} }
-{ "operation":"system_memory", "payload":{} }
-{ "db":"myapp/main", "operation":"load_db", "payload":{} }
-{ "db":"myapp/main", "operation":"sync_db", "payload":{} }
-{ "db":"myapp/main", "operation":"create_snapshot", "payload":{} }
-{ "db":"myapp/main", "operation":"list_snapshots", "payload":{} }
-{ "db":"myapp/main", "operation":"get_sync_status", "payload":{} }
-{ "db":"myapp/main", "operation":"verify_db", "payload":{} }
-{ "db":"myapp/main", "operation":"restore_snapshot", "payload":{"snapshot_id":"20260304T010203Z"} }
-{ "db":"myapp/main", "operation":"compact_wal", "payload":{"retain_segments":500} }
-{ "db":"myapp/main", "operation":"clone_db", "payload":{"to_db_path":"myapp/main_clone"} }
-{ "db":"myapp/main", "operation":"create_backup", "payload":{"backup_tag":"nightly"} }
-{ "db":"myapp/main", "operation":"restore_backup", "payload":{"backup_tag":"nightly"} }
-{ "db":"myapp/main", "operation":"list_backups", "payload":{"limit":20} }
-{ "db":"myapp/main", "operation":"tag_backup", "payload":{"backup_id":"bkp_123","backup_tag":"gold"} }
-{ "db":"myapp/main", "operation":"offload_db", "payload":{} }
-{ "db":"myapp/main", "operation":"vacuum_db", "payload":{} }
-{ "db":"myapp/main", "operation":"reap_db", "payload":{} }
+```jsonc
+// Create a database
+{
+  "db": "myapp/main",
+  "operation": "create_db",
+  "payload": {}
+}
+
+// Check existence
+{
+  "db": "myapp/main",
+  "operation": "db_exists",
+  "payload": {}
+}
+
+// List command names (global)
+{
+  "operation": "list_commands",
+  "payload": {}
+}
+
+// List loaded databases (global)
+{
+  "operation": "list_dbs",
+  "payload": {}
+}
+
+// List all known databases (global)
+{
+  "operation": "list_all_dbs",
+  "payload": {}
+}
+
+// Memory and write-queue view (global)
+{
+  "operation": "system_memory",
+  "payload": {}
+}
+
+// Hydrate from S3
+{
+  "db": "myapp/main",
+  "operation": "load_db",
+  "payload": {}
+}
+
+// Force S3 sync
+{
+  "db": "myapp/main",
+  "operation": "sync_db",
+  "payload": {}
+}
+
+// Snapshot (alias of sync_db)
+{
+  "db": "myapp/main",
+  "operation": "create_snapshot",
+  "payload": {}
+}
+
+// List snapshots
+{
+  "db": "myapp/main",
+  "operation": "list_snapshots",
+  "payload": {}
+}
+
+// Sync status
+{
+  "db": "myapp/main",
+  "operation": "get_sync_status",
+  "payload": {}
+}
+
+// Verify remote objects
+{
+  "db": "myapp/main",
+  "operation": "verify_db",
+  "payload": {}
+}
+
+// Restore a snapshot
+{
+  "db": "myapp/main",
+  "operation": "restore_snapshot",
+  "payload": {"snapshot_id": "20260304T010203Z"}
+}
+
+// Compact WAL metadata
+{
+  "db": "myapp/main",
+  "operation": "compact_wal",
+  "payload": {"retain_segments": 500}
+}
+
+// Clone to a new path
+{
+  "db": "myapp/main",
+  "operation": "clone_db",
+  "payload": {"to_db_path": "myapp/main_clone"}
+}
+
+// Tagged backup
+{
+  "db": "myapp/main",
+  "operation": "create_backup",
+  "payload": {"backup_tag": "nightly"}
+}
+
+// Restore by tag
+{
+  "db": "myapp/main",
+  "operation": "restore_backup",
+  "payload": {"backup_tag": "nightly"}
+}
+
+// List backups
+{
+  "db": "myapp/main",
+  "operation": "list_backups",
+  "payload": {"limit": 20}
+}
+
+// Tag an existing backup
+{
+  "db": "myapp/main",
+  "operation": "tag_backup",
+  "payload": {"backup_id": "bkp_123", "backup_tag": "gold"}
+}
+
+// Unload the local copy
+{
+  "db": "myapp/main",
+  "operation": "offload_db",
+  "payload": {}
+}
+
+// Vacuum
+{
+  "db": "myapp/main",
+  "operation": "vacuum_db",
+  "payload": {}
+}
+
+// Run TTL/lifecycle now
+{
+  "db": "myapp/main",
+  "operation": "reap_db",
+  "payload": {}
+}
 ```
 
 ### Import, export, jobs, SQL
 
-```jsonl
-{ "db":"myapp/main", "operation":"import_jsonl", "namespace":"users", "payload":{"source_path":"s3://bucket/path/users.jsonl.zst","on_conflict":"skip"} }
-{ "db":"myapp/main", "operation":"export_jsonl", "namespace":"users", "payload":{"target_path":"s3://bucket/exports/users","compress":true} }
-{ "db":"myapp/main", "operation":"get_job", "payload":{"job_id":"job_123"} }
-{ "db":"myapp/main", "operation":"list_jobs", "payload":{"job_type":"import_jsonl","status":"failed"} }
-{ "db":"myapp/main", "operation":"continue_job", "payload":{"job_id":"job_123"} }
-{ "db":"myapp/main", "operation":"abort_job", "payload":{"job_id":"job_123"} }
-{ "db":"myapp/main", "operation":"sql_list_tables", "payload":{} }
-{ "db":"myapp/main", "operation":"sql_get_table_schema", "payload":{"table":"customers"} }
-{ "db":"myapp/main", "operation":"sql_execute", "payload":{"sql":"SELECT id, email FROM customers ORDER BY id LIMIT 25","params":[]} }
+```jsonc
+// Import from S3
+{
+  "db": "myapp/main",
+  "operation": "import_jsonl",
+  "namespace": "users",
+  "payload": {
+    "source_path": "s3://bucket/path/users.jsonl.zst",
+    "on_conflict": "skip"
+  }
+}
+
+// Export to S3
+{
+  "db": "myapp/main",
+  "operation": "export_jsonl",
+  "namespace": "users",
+  "payload": {"target_path": "s3://bucket/exports/users", "compress": true}
+}
+
+// Inspect a job
+{
+  "db": "myapp/main",
+  "operation": "get_job",
+  "payload": {"job_id": "job_123"}
+}
+
+// List failed imports
+{
+  "db": "myapp/main",
+  "operation": "list_jobs",
+  "payload": {"job_type": "import_jsonl", "status": "failed"}
+}
+
+// Resume a job
+{
+  "db": "myapp/main",
+  "operation": "continue_job",
+  "payload": {"job_id": "job_123"}
+}
+
+// Abort a job
+{
+  "db": "myapp/main",
+  "operation": "abort_job",
+  "payload": {"job_id": "job_123"}
+}
+
+// List SQL tables
+{
+  "db": "myapp/main",
+  "operation": "sql_list_tables",
+  "payload": {}
+}
+
+// Table schema
+{
+  "db": "myapp/main",
+  "operation": "sql_get_table_schema",
+  "payload": {"table": "customers"}
+}
+
+// Run a SQL query
+{
+  "db": "myapp/main",
+  "operation": "sql_execute",
+  "payload": {
+    "sql": "SELECT id, email FROM customers ORDER BY id LIMIT 25",
+    "params": []
+  }
+}
 ```
 
 ### Product stores
 
-```jsonl
-{ "db":"myapp/main", "operation":"metrics_ingest", "payload":{"events":[{"event":"api.request","dimensions":{"endpoint":"/v1/chat","duration_ms":120}}]} }
-{ "db":"myapp/main", "operation":"metrics_query", "payload":{"event":"api.request","range":"24h","interval":"hour","metrics":[{"op":"count","field":"*","alias":"requests","label":"Requests"}]} }
-{ "db":"myapp/main", "operation":"metrics_catalog", "payload":{"type":"event"} }
-{ "db":"myapp/main", "operation":"user_create", "payload":{"email":"a@b.com","password_hash":"$argon2id$...","password_algo":"argon2id"} }
-{ "db":"myapp/main", "operation":"user_get", "payload":{"email":"a@b.com"} }
-{ "db":"myapp/main", "operation":"user_consume_token", "payload":{"token_hash":"sha256:abc","kind":"password_reset"} }
-{ "db":"myapp/main", "operation":"file_create", "payload":{"storage_backend":"s3","storage_path":"s3://files/u1/a.png","owner_type":"user","owner_id":"u1"} }
-{ "db":"myapp/main", "operation":"file_query", "payload":{"owner_type":"user","owner_id":"u1","status":"active"} }
+```jsonc
+// Ingest a metric event
+{
+  "db": "myapp/main",
+  "operation": "metrics_ingest",
+  "payload": {
+    "events": [
+      {
+        "event": "api.request",
+        "dimensions": {"endpoint": "/v1/chat", "duration_ms": 120}
+      }
+    ]
+  }
+}
+
+// Hourly request counts, last 24h
+{
+  "db": "myapp/main",
+  "operation": "metrics_query",
+  "payload": {
+    "event": "api.request",
+    "range": "24h",
+    "interval": "hour",
+    "metrics": [
+      {
+        "op": "count",
+        "field": "*",
+        "alias": "requests",
+        "label": "Requests"
+      }
+    ]
+  }
+}
+
+// List metric event names
+{
+  "db": "myapp/main",
+  "operation": "metrics_catalog",
+  "payload": {"type": "event"}
+}
+
+// Create a user
+{
+  "db": "myapp/main",
+  "operation": "user_create",
+  "payload": {
+    "email": "a@b.com",
+    "password_hash": "$argon2id$...",
+    "password_algo": "argon2id"
+  }
+}
+
+// Get a user by email
+{
+  "db": "myapp/main",
+  "operation": "user_get",
+  "payload": {"email": "a@b.com"}
+}
+
+// Consume a reset token
+{
+  "db": "myapp/main",
+  "operation": "user_consume_token",
+  "payload": {"token_hash": "sha256:abc", "kind": "password_reset"}
+}
+
+// Register a file
+{
+  "db": "myapp/main",
+  "operation": "file_create",
+  "payload": {
+    "storage_backend": "s3",
+    "storage_path": "s3://files/u1/a.png",
+    "owner_type": "user",
+    "owner_id": "u1"
+  }
+}
+
+// List a user's files
+{
+  "db": "myapp/main",
+  "operation": "file_query",
+  "payload": {"owner_type": "user", "owner_id": "u1", "status": "active"}
+}
 ```
 
 ---
@@ -5533,7 +6243,7 @@ Compact copy/paste requests. All examples use `db: "myapp/main"`; add the `X-Acc
 
 ### Naming
 
-The canonical product name is **Kokoadb** and the supported environment prefix is `KOKOADB_`. One legacy name remains for browser compatibility:
+The canonical product name is **KDB** and the supported environment prefix is `KOKOADB_`. One legacy name remains for browser compatibility:
 
 | Surface | Legacy value | Status |
 |---|---|---|
@@ -5543,9 +6253,181 @@ Use the canonical forms in new deployments.
 
 ---
 
+## Payload property reference
+
+Every reusable `payload` key. Operation sections remain authoritative where a field has specialized behavior.
+
+### Selection and scope
+
+| Field | Type | Description |
+|---|---|---|
+| `id` | string | Single document id selector. |
+| `ids` | string[] | Multi-id selector. |
+| `filter` | object | Filter expression built from [Filter operators](#filter-operators). |
+| `scope` | string | `namespace` (default) or `all`. |
+| `_user_id` | string | Document-table user reference column, stored outside `data`. |
+| `search` | string | FTS text for `query` (alias `q`); switches the query to live-document FTS5. |
+
+### Write payloads
+
+| Field | Type | Description |
+|---|---|---|
+| `data` | object \| array | Main operation data payload. |
+| `insert_data` | object | Upsert / insert-if-absent insert payload. |
+| `update_data` | object | Upsert update payload. |
+| `metadata` | object | Hidden `_metadata` object (documents) or app metadata (files). |
+| `user_id` | string | Identity user selector, or the new document owner for a single explicit-ID `update`. |
+| `max_docs` | int | Write cap: `-1` all, `0` no-op, `1+` cap. |
+| `dry_run` | bool | Simulation mode; no write. |
+| `commit` | bool | Per-request ack override: `true` committed, `false` accepted. |
+| `replace` | bool | Fully replace one explicit-ID document. |
+| `array_filters` | object | Named conditions for [positional array updates](#positional-array-updates). |
+| `allow_system_timestamps` | bool | Allow `_created_at` / `_modified_at` in input where supported. |
+| `unique_fields` | string[] | Insert-family soft uniqueness paths (dot notation). |
+| `on_conflict` | string | Conflict policy; values differ per operation. |
+| `lifecycle` | object \| object[] | Named scheduled conditional transitions. |
+
+### Read shaping
+
+| Field | Type | Description |
+|---|---|---|
+| `sort` | object \| string | Sort definition. |
+| `fields` | string[] | Include projection paths. |
+| `exclude_fields` | string[] | Exclude projection paths. `_id`, `_user_id`, and an included `_namespace` are always kept. |
+| `limit` / `offset` | int | Offset pagination. |
+| `page` / `per_page` | int | Page pagination (used when `limit`/`offset` are absent). |
+| `include_namespace` | bool | Include `_namespace` (alias `include_name`). |
+| `include_metadata` | bool | Include the hidden `_metadata` object. Hidden by default. |
+| `include_archive` | bool | Read live + archived. |
+| `archive_only` | bool | Read archived only. |
+| `explain` | bool | Return generated WHERE SQL, bind count, and source instead of documents. |
+| `cache` | bool \| int | Read cache policy. |
+| `force_db` | bool | For exact `_id`/`_id.$in` reads, bypass the pending accepted-write overlay. |
+| `compute` | object | [Compute operators](#compute-operators) spec. |
+| `lookups` | object | [Lookup](#lookup-operators) map. |
+| `lookup_depth_override` | int | Per-request lookup depth override. |
+| `attach_users` | bool | Side-load Identity users referenced by `_user_id`. |
+| `attach_user_fields` | string[] | Fields for attached users. Defaults to `id`, `first_name`, `last_name`, `profile_photo`; supports nested `data.*`. |
+| `group_by` | string \| array | Metrics grouping. **Reserved and unimplemented in `aggregate`.** |
+
+### TTL, archive, lifecycle
+
+| Field | Type | Description |
+|---|---|---|
+| `ttl_seconds` | int | TTL seconds. `0` clears an existing TTL. |
+| `expiry_behavior` | string | `archive` (default) or `delete`. |
+| `purge` | bool | Hard-delete flag for delete/drop operations. |
+| `txn_id` | string | Archive transaction selector (maps to `_txn_id`). |
+| `transition_id` | string | Durable lifecycle transition selector. |
+| `document_id` | string | Lifecycle document selector; `id` also accepted. |
+| `at` | string | Lifecycle execution time (RFC3339 UTC). Mutually exclusive with `after_seconds`. |
+| `after_seconds` | int | Positive lifecycle delay, resolved when the scheduling write commits. |
+| `when` | object | Filter condition evaluated against the document at execution time. |
+| `update` | object | Lifecycle patch or mutation operators applied when the condition matches. |
+| `name` | string | Transition name, scoped to the document. |
+| `execute_at_from` / `execute_at_to` | string | Inclusive RFC3339 bounds for `list_transitions`. |
+
+### Batch operations
+
+| Field | Type | Description |
+|---|---|---|
+| `operations` | array | Child envelopes for `multi_query` and `transaction`. |
+| `alias` | string | Required unique child result name in `multi_query`; optional in `transaction`; also a metrics result alias. |
+| `on_error` | string | `fail` (default) or `continue`. |
+
+### Import and export
+
+| Field | Type | Description |
+|---|---|---|
+| `source_path` | string | Local path or `s3://bucket/key` for `import_jsonl`. |
+| `source_hash` | string | Source identity for import dedupe/validation. |
+| `target_path` | string | Target path or prefix for `export_jsonl`. |
+| `compress` | bool | Export compression toggle (default `true`). |
+| `batch_size` | int | Import batch size. |
+| `ignore_input_id` | bool | Import: drop incoming `_id`/`id`. `_key` remains ordinary data. |
+| `include_system_timestamps` | bool | Export toggle for system timestamps. |
+| `drop_keys` | string[] | Import-time field paths to remove. |
+| `resumable` | bool | Import job resumable flag. |
+| `expires_in` | int | Presigned URL lifetime (seconds); also an identity token offset. |
+| `type` | string | Artifact type for `create_download_url`: `export`, `backup`, `snapshot`. |
+
+### Jobs
+
+| Field | Type | Description |
+|---|---|---|
+| `job_id` | string | Job selector. |
+| `job_type` | string | Optional job type filter/hint. |
+| `status` | string | Status filter for `list_jobs`; also an identity/file status value. |
+
+### Database administration
+
+| Field | Type | Description |
+|---|---|---|
+| `from_namespace` / `to_namespace` | string | Source/target for `change_namespace` and `rename_namespace`. |
+| `to_db_path` | string | Target for `clone_db`. |
+| `backup_db_path` | string | Backup/restore path. |
+| `backup_id` / `backup_tag` / `backup_at` | string | Backup selectors (`backup_at` is RFC3339 UTC). |
+| `latest` | bool | Restore/download selector: latest artifact. |
+| `snapshot_id` | string | Snapshot selector. |
+| `retain_segments` | int | WAL compaction retain count. |
+| `index_name` / `index_path` | string | Index name / JSON path. |
+| `enable` | bool | FTS flag for `enable_fts_index`. |
+| `sql` | string | Statement for `sql_execute`. |
+| `params` | array | Positional bind parameters for `sql_execute`. |
+| `table` | string | Table name for `sql_get_table_schema`. |
+
+`delete_db` and `purge_system_db` accept no payload options. Database deletion always creates its own archive-tagged backup target.
+
+### Metrics
+
+| Field | Type | Description |
+|---|---|---|
+| `event` / `events` | string / array | Event selector, or events to ingest. |
+| `metrics` | array | Metric definitions. |
+| `batch` | array | Multiple metrics queries in one request. |
+| `start` / `end` | string | Query bounds (RFC3339 or `YYYY-MM-DD`). |
+| `range` | string | Relative window, e.g. `24h`, `7d`, `last_month`. |
+| `interval` | string | Bucket: `minute`, `hour`, `day`, `week`, `month`, `year`. |
+| `label` | string | Result label; supports templates like `{{start YYYY-MM-DD}}`. |
+| `bucket_label` | string | Item bucket label template, e.g. `{{bucket HH:mm}}`. |
+
+### Identity
+
+| Field | Type | Description |
+|---|---|---|
+| `email`, `username`, `phone` | string | User selectors / attributes. |
+| `users` | object[] | Batch `user_create` items; exclusive with single-user payload fields. Maximum set by `KOKOADB_IDENTITY_CREATE_MAX_BATCH` (default 500). |
+| `first_name`, `last_name`, `profile_photo` | string | First-class profile columns. |
+| `provider` / `provider_user_id` | string | External provider name and stable external id. |
+| `password_hash` / `password_algo` | string | App-generated hash and algorithm label. KDB never stores raw passwords. |
+| `include_credentials` | bool | `user_get` only. Default `false`; when true, adds `password_hash` and `password_algo` to the returned user item for backend verification. |
+| `requires_password_change` | bool | Account signal for the app. Defaults to `false` on create. |
+| `token_hash` / `token_id` | string | App-generated token hash; internal token selector. |
+| `kind` | string | Token kind, e.g. `password_reset`, `email_verify`, `api_key`. |
+| `allow_multi` | bool | Token option. Default `false` revokes active same-kind tokens. |
+| `expires_at` / `expires_in` | string / int | Token expiration datetime or offset in seconds. |
+| `status_reason` | string | Status reason. |
+| `status_expires_at` / `status_expires_in` | string / int | Scheduled status transition time or offset. |
+| `status_next` / `status_next_reason` | string | Status to apply on expiration, and its reason. |
+| `changed_by` | string | Actor/service marker for status changes. |
+
+### Files
+
+| Field | Type | Description |
+|---|---|---|
+| `bucket` | string | Bucket/group name; defaults to `default`. |
+| `storage_backend` | string | Backend marker, e.g. `local`, `s3`, `external`. |
+| `storage_path` | string | Object location managed by the application. |
+| `filename` / `content_type` | string | Display filename and MIME type. |
+| `size_bytes` | int | File size, provided by the application. |
+| `sha256` | string | Content checksum/fingerprint. |
+| `owner_type` / `owner_id` | string | Generic owner attachment, e.g. `user` + `u123`. |
+| `uploaded_at` | string | When the app/object store received the file. Defaults to server UTC now. |
+
+---
 
 ## License
 
-Kokoadb is licensed under the **MIT License**.
+KDB is licensed under the **MIT License**.
 
 Copyright (c) 2026-Forever Singlebase. All rights reserved.

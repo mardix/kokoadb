@@ -382,9 +382,13 @@ END;
 "#;
 
 /// Ensures the single-row internal metadata record exists for this database.
-pub async fn ensure_system_meta(conn: &Connection, default_fts_enabled: bool) -> AppResult<()> {
+async fn ensure_system_meta(conn: &Connection, initialize_fts: bool) -> AppResult<()> {
     let version = env!("CARGO_PKG_VERSION");
-    conn.execute(
+    let tx = conn
+        .transaction()
+        .await
+        .map_err(|e| AppError::Internal(format!("system meta init begin failed: {e}")))?;
+    tx.execute(
         "INSERT OR IGNORE INTO __kdb_system_meta (
             id, schema_version, created_at, created_by_version, last_migrated_at, last_migrated_by_version
          ) VALUES (
@@ -395,23 +399,21 @@ pub async fn ensure_system_meta(conn: &Connection, default_fts_enabled: bool) ->
     .await
     .map_err(|e| AppError::Internal(format!("system meta init failed: {e}")))?;
 
-    conn.execute(
+    let inserted = tx.execute(
         "INSERT OR IGNORE INTO __kdb_system_config (key, value, updated_at)
-         VALUES ('fts_enabled', '0', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
-        (),
+         VALUES ('fts_enabled', ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
+        libsql::params![if initialize_fts { "1" } else { "0" }],
     )
     .await
     .map_err(|e| AppError::Internal(format!("system config init failed: {e}")))?;
 
-    let db_enabled = get_bool_config(conn, "fts_enabled").await?.unwrap_or(false);
-    let effective_enabled = default_fts_enabled && db_enabled;
-    set_fts_index_enabled(conn, effective_enabled).await?;
-
-    if db_enabled != effective_enabled {
-        set_bool_config(conn, "fts_enabled", effective_enabled).await?;
+    if initialize_fts && inserted > 0 {
+        set_fts_index_enabled(&tx, true).await?;
     }
 
-    Ok(())
+    tx.commit()
+        .await
+        .map_err(|e| AppError::Internal(format!("system meta init commit failed: {e}")))
 }
 
 /// Adds identity columns introduced during the current pre-1.0 schema version.
@@ -507,7 +509,7 @@ async fn ensure_document_metadata_schema(conn: &Connection) -> AppResult<()> {
 }
 
 /// Initializes schema and system metadata with retry/backoff for transient sqlite lock contention.
-pub async fn init_schema_with_retry(conn: &Connection, default_fts_enabled: bool) -> AppResult<()> {
+pub async fn init_schema_with_retry(conn: &Connection, initialize_fts: bool) -> AppResult<()> {
     const MAX_ATTEMPTS: usize = 8;
     const BASE_BACKOFF_MS: u64 = 25;
 
@@ -522,7 +524,7 @@ pub async fn init_schema_with_retry(conn: &Connection, default_fts_enabled: bool
             Ok(_) => match async {
                 ensure_identity_schema(conn).await?;
                 ensure_document_metadata_schema(conn).await?;
-                ensure_system_meta(conn, default_fts_enabled).await
+                ensure_system_meta(conn, initialize_fts).await
             }
             .await
             {
@@ -639,6 +641,47 @@ mod tests {
         drop(conn);
         drop(db);
         let _ = tokio::fs::remove_file(path).await;
+    }
+
+    #[tokio::test]
+    async fn fts_default_only_applies_when_creating_a_database() {
+        let root = std::env::temp_dir().join(format!("kokoa_fts_{}", Uuid::new_v4().simple()));
+        let path = root.to_string_lossy().into_owned();
+        let engine = crate::storage::local::LocalEngine::new(path.clone(), false, 1);
+        let conn = engine.get_conn("manual", true).await.unwrap();
+        assert_eq!(get_bool_config(&conn, "fts_enabled").await.unwrap(), Some(false));
+        assert!(conn.query("SELECT id FROM __kdb_documents_fts", ()).await.is_err());
+        conn.execute(
+            r#"INSERT INTO __kdb_documents (id, collection, data)
+               VALUES ('old', 'docs', '{"title":"backfill"}')"#,
+            (),
+        )
+        .await
+        .unwrap();
+        drop(conn);
+        drop(engine);
+
+        let engine = crate::storage::local::LocalEngine::new(path.clone(), true, 1);
+        let conn = engine.get_conn("manual", false).await.unwrap();
+        assert_eq!(get_bool_config(&conn, "fts_enabled").await.unwrap(), Some(false));
+        assert!(conn.query("SELECT id FROM __kdb_documents_fts", ()).await.is_err());
+        assert_eq!(reindex_fts(&conn).await.unwrap(), 1);
+        set_bool_config(&conn, "fts_enabled", false).await.unwrap();
+        drop(conn);
+        drop(engine);
+
+        let engine = crate::storage::local::LocalEngine::new(path, true, 1);
+        let conn = engine.get_conn("manual", false).await.unwrap();
+        assert_eq!(get_bool_config(&conn, "fts_enabled").await.unwrap(), Some(false));
+        let mut rows = conn
+            .query("SELECT id FROM __kdb_documents_fts WHERE content MATCH 'backfill'", ())
+            .await
+            .unwrap();
+        assert_eq!(rows.next().await.unwrap().unwrap().get::<String>(0).unwrap(), "old");
+        drop(rows);
+        drop(conn);
+        drop(engine);
+        tokio::fs::remove_dir_all(root).await.unwrap();
     }
 
     #[tokio::test]

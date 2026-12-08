@@ -1,365 +1,228 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { useAdmin } from '../context/AdminContext.jsx';
 import { defaultMetricForm, metricPayloadFromForm } from '../lib/presets.js';
 import { aliasFromField, pretty, titleFromAlias, tryParseJson } from '../lib/format.js';
 import { Field } from './SettingsPanel.jsx';
 import { JsonEditor, formatJsonText } from './JsonEditor.jsx';
-import { PageHeader } from './Layout.jsx';
 import { ResponsePanel } from './ResponsePanel.jsx';
-import { DataBrowserFrame, DataBrowserTabs } from './DataBrowserFrame.jsx';
+import { DataBrowserFrame } from './DataBrowserFrame.jsx';
+import { WorkspaceActions, WorkspaceDialog, WorkspaceQuery } from './WorkspaceControls.jsx';
 
-const modes = [
-  { id: 'query', label: 'Data' },
-  { id: 'ingest', label: 'Ingest' },
-  { id: 'raw', label: 'Raw' }
-];
-
-const sampleEvents = [
-  {
-    event: 'api.request',
-    ts: { '@@now': true },
-    value: 1,
-    dimensions: { endpoint: '/v1/gateway', method: 'POST', status: 200, duration_ms: 42 }
-  }
-];
-
+const ALL_EVENTS = 'all';
+const EVENT_PREFIX = 'event:';
 const quickRanges = ['1h', '6h', '24h', '7d', '30d', 'today', 'yesterday', 'this_week', 'this_month'];
 const quickIntervals = ['minute', 'hour', 'day', 'week', 'month'];
 
-export function MetricsEventsConsole() {
-  return <MetricsEventsPanel />;
+function metricFormForEvent(event = '') {
+  return { ...defaultMetricForm(), event, groups: '' };
 }
 
-export function MetricsEventsPanel({ embedded = false, db }) {
+export function MetricsEventsPanel({ db }) {
   const { settings, gateway, runStatusCall, showToast } = useAdmin();
   const activeDb = db || settings.db;
-  const [mode, setMode] = useState('query');
-  const [form, setForm] = useState(defaultMetricForm);
-  const [queryPreview, setQueryPreview] = useState(() => pretty({ db: activeDb, operation: 'metrics_query', payload: metricPayloadFromForm(defaultMetricForm()) }));
-  const [ingestText, setIngestText] = useState(() => pretty(sampleEvents));
-  const [rawText, setRawText] = useState(() => pretty({ db: activeDb, operation: 'metrics_query', payload: metricPayloadFromForm(defaultMetricForm()) }));
-  const [response, setResponse] = useState(null);
-  const [responseDurationMs, setResponseDurationMs] = useState(null);
-  const [catalogEvents, setCatalogEvents] = useState([]);
-  const [catalogDimensions, setCatalogDimensions] = useState([]);
-  const [catalogLoading, setCatalogLoading] = useState(false);
-  const [catalogError, setCatalogError] = useState('');
+  const [form, setForm] = useState(metricFormForEvent);
+  const [selectedEvent, setSelectedEvent] = useState('');
+  const [queryOpen, setQueryOpen] = useState(false);
+  const [result, setResult] = useState(null);
+  const [catalog, setCatalog] = useState({ events: [], loading: false, error: '' });
+  const [dimensions, setDimensions] = useState({ event: '', items: [], error: '' });
+  const [dimensionRevision, setDimensionRevision] = useState(0);
+  const [ingestOpen, setIngestOpen] = useState(false);
+  const queryButton = useRef(null);
+  const queryId = useId();
+  const queryRequestId = useRef(0);
+  const catalogRequestId = useRef(0);
+  const draftEvent = form.event.trim();
+  const { request, error } = queryOpen ? buildMetricQuery(activeDb, form) : {};
+  const currentResult = result?.request.payload.event === selectedEvent ? result : null;
 
   useEffect(() => {
-    const request = { db: activeDb, operation: 'metrics_query', payload: metricPayloadFromForm(form) };
-    setQueryPreview(pretty(request));
-    setRawText((prev) => {
-      const [parsed] = tryParseJson(prev);
-      if (parsed?.operation && parsed.operation !== 'metrics_query') return prev;
-      return pretty(request);
-    });
-  }, [activeDb, form]);
-
-  useEffect(() => {
-    if (!activeDb) return;
-    void loadCatalogEvents();
+    if (activeDb) void loadCatalog();
+    return () => {
+      queryRequestId.current += 1;
+      catalogRequestId.current += 1;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeDb]);
 
   useEffect(() => {
-    if (!activeDb || !form.event) {
-      setCatalogDimensions([]);
-      return;
-    }
-    const handle = window.setTimeout(() => {
-      void loadCatalogDimensions(form.event);
+    if (!activeDb || !queryOpen || !draftEvent) return;
+    let ignore = false;
+    const timer = window.setTimeout(async () => {
+      try {
+        const data = await gateway({ db: activeDb, operation: 'metrics_catalog', payload: { type: 'dimension', name: draftEvent, limit: 500 } });
+        if (!ignore) setDimensions({ event: draftEvent, items: catalogValues(data), error: '' });
+      } catch (error) {
+        if (!ignore) setDimensions({ event: draftEvent, items: [], error: error.message || 'Unable to load event dimensions.' });
+      }
     }, 250);
-    return () => window.clearTimeout(handle);
-  }, [activeDb, form.event]);
+    return () => {
+      ignore = true;
+      window.clearTimeout(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeDb, queryOpen, draftEvent, dimensionRevision]);
 
-  function update(key, value) {
-    setForm((prev) => ({ ...prev, [key]: value }));
-  }
-
-  async function loadCatalogEvents() {
-    if (!activeDb) return;
-    setCatalogLoading(true);
-    setCatalogError('');
+  async function loadCatalog() {
+    const requestId = ++catalogRequestId.current;
+    setCatalog((current) => ({ ...current, loading: true, error: '' }));
     try {
       const data = await gateway({ db: activeDb, operation: 'metrics_catalog', payload: { type: 'event', limit: 500 } });
-      setCatalogEvents(catalogValues(data));
+      if (requestId === catalogRequestId.current) setCatalog({ events: catalogValues(data), loading: false, error: '' });
     } catch (error) {
-      setCatalogError(error.message || 'Unable to load metrics catalog');
-    } finally {
-      setCatalogLoading(false);
-    }
-  }
-
-  async function loadCatalogDimensions(eventName) {
-    if (!activeDb || !eventName) return;
-    setCatalogError('');
-    try {
-      const data = await gateway({ db: activeDb, operation: 'metrics_catalog', payload: { type: 'dimension', name: eventName, limit: 500 } });
-      setCatalogDimensions(catalogValues(data));
-    } catch (error) {
-      setCatalogDimensions([]);
-      setCatalogError(error.message || 'Unable to load event dimensions');
-    }
-  }
-
-  function selectEvent(eventName) {
-    update('event', eventName);
-  }
-
-  function addGroup(field) {
-    setForm((prev) => ({ ...prev, groups: addCsvValue(prev.groups, field) }));
-  }
-
-  function addMetric(op, field) {
-    setForm((prev) => ({ ...prev, metrics: addMetricToText(prev.metrics, op, field) }));
-  }
-
-  function applyQuickRange(range) {
-    setForm((prev) => ({ ...prev, rangeMode: 'preset', range }));
-  }
-
-  function resetSample() {
-    const next = defaultMetricForm();
-    const request = { db: activeDb, operation: 'metrics_query', payload: metricPayloadFromForm(next) };
-    setForm(next);
-    setQueryPreview(pretty(request));
-    setRawText(pretty(request));
-    setIngestText(pretty(sampleEvents));
-  }
-
-  function buildQueryRequest() {
-    try {
-      if (!activeDb) {
-        showToast('Select a DB first', true);
-        return null;
+      if (requestId === catalogRequestId.current) {
+        setCatalog((current) => ({ ...current, loading: false, error: error.message || 'Unable to load metrics catalog.' }));
       }
-      const request = { db: activeDb, operation: 'metrics_query', payload: metricPayloadFromForm(form) };
-      setQueryPreview(pretty(request));
-      return request;
-    } catch (error) {
-      showToast(`Invalid metrics/filter JSON: ${error.message}`, true);
-      return null;
     }
   }
 
-  function buildIngestRequest() {
-    const [events, error] = tryParseJson(ingestText);
-    if (error) {
-      showToast(`Invalid events JSON: ${error.message}`, true);
-      return null;
-    }
-    if (!Array.isArray(events) || !events.length) {
-      showToast('Ingest requires a non-empty events array', true);
-      return null;
-    }
-    return { db: activeDb, operation: 'metrics_ingest', payload: { events, commit: false } };
-  }
-
-  function buildRawRequest() {
-    const [request, error] = tryParseJson(rawText);
-    if (error) {
-      showToast(`Invalid raw request JSON: ${error.message}`, true);
-      return null;
-    }
-    request.db = activeDb;
-    return request;
-  }
-
-  async function runRequest(request) {
-    if (!request) return;
+  async function runQuery(nextRequest, nextForm, refresh = false) {
+    if (!nextRequest) return;
+    const requestId = ++queryRequestId.current;
     await runStatusCall(async () => {
-      const startedAt = performance.now();
-      const data = await gateway(request);
-      setResponse(data);
-      setResponseDurationMs(performance.now() - startedAt);
-      if (request.operation === 'metrics_ingest') {
-        void loadCatalogEvents();
-        void loadCatalogDimensions(form.event);
-      }
-      return data;
+      const started = performance.now();
+      // Ingest does not invalidate cached metrics; an explicit Refresh reads fresh data.
+      const data = await gateway(refresh ? { ...nextRequest, payload: { ...nextRequest.payload, cache: false } } : nextRequest);
+      if (requestId !== queryRequestId.current) return;
+      setSelectedEvent(nextRequest.payload.event);
+      setResult({ request: nextRequest, form: nextForm, data, durationMs: performance.now() - started });
     });
   }
 
-  async function copyRequest(request) {
-    if (!request) return;
-    await navigator.clipboard.writeText(pretty(request));
-    showToast('Metrics request copied');
+  function selectEvent(event) {
+    const nextForm = currentResult?.form.event === event ? currentResult.form : metricFormForEvent(event);
+    setForm(nextForm);
+    setQueryOpen(false);
+    setSelectedEvent(event);
+    if (!event) {
+      queryRequestId.current += 1;
+      setResult(null);
+      return;
+    }
+    setDimensions({ event: '', items: [], error: '' });
+    void runQuery(buildMetricQuery(activeDb, nextForm).request, nextForm);
   }
 
-  function formatRaw() {
+  async function refreshMetrics() {
+    setDimensionRevision((value) => value + 1);
+    await Promise.all([
+      loadCatalog(),
+      currentResult ? runQuery(currentResult.request, currentResult.form, true) : undefined
+    ]);
+  }
+
+  function update(key, value) {
+    setForm((current) => ({ ...current, [key]: value }));
+  }
+
+  function addGroup(field) {
+    setForm((current) => ({ ...current, groups: addCsvValue(current.groups, field) }));
+  }
+
+  function addMetric(op, field) {
+    setForm((current) => ({ ...current, metrics: addMetricToText(current.metrics, op, field) }));
+  }
+
+  async function submitIngest(events) {
+    if (!activeDb) return 'Select a database first.';
+    const ingestRequest = buildIngestRequest(activeDb, events);
     try {
-      setRawText(formatJsonText(rawText));
+      const data = await gateway(ingestRequest);
+      const count = data?.data?.count ?? events.length;
+      const queued = data?.data?.queued === true || data?.committed === false;
+      setIngestOpen(false);
+      showToast(`${count} metric ${count === 1 ? 'event' : 'events'} ${queued ? 'queued' : 'ingested'}`);
+      if (!queued) await refreshMetrics();
     } catch (error) {
-      showToast(`Invalid raw request JSON: ${error.message}`, true);
+      return error.message || 'Could not ingest metric events.';
     }
   }
 
   return (
-    <section className="space-y-4">
-      {embedded ? (
-        <MetricsModeHeader mode={mode} onMode={setMode} />
-      ) : (
-        <PageHeader
-          eyebrow="Metrics"
-          title="Metrics Console"
-          description="Query and ingest metric events for the selected database."
-          actions={<button onClick={resetSample} className="btn-secondary">Sample</button>}
-        />
-      )}
-
-      {!embedded ? <MetricsModeHeader mode={mode} onMode={setMode} /> : null}
-
-      {mode === 'query' ? (
-        <MetricsQueryMode
-          form={form}
-          requestPreview={queryPreview}
-          catalogEvents={catalogEvents}
-          catalogDimensions={catalogDimensions}
-          catalogLoading={catalogLoading}
-          catalogError={catalogError}
-          onChange={update}
-          onSelectEvent={selectEvent}
-          onAddGroup={addGroup}
-          onAddMetric={addMetric}
-          onQuickRange={applyQuickRange}
-          onRefreshCatalog={loadCatalogEvents}
-          onCopy={() => copyRequest(buildQueryRequest())}
-          onPreview={buildQueryRequest}
-          onRun={() => runRequest(buildQueryRequest())}
-          response={response}
-          responseDurationMs={responseDurationMs}
-        />
-      ) : null}
-
-      {mode === 'ingest' ? (
-        <MetricsIngestMode
-          value={ingestText}
-          event={form.event}
-          onUseEvent={selectEvent}
-          catalogEvents={catalogEvents}
-          onChange={setIngestText}
-          onCopy={() => copyRequest(buildIngestRequest())}
-          onRun={() => runRequest(buildIngestRequest())}
-        />
-      ) : null}
-
-      {mode === 'raw' ? (
-        <MetricsRawMode
-          value={rawText}
-          onChange={setRawText}
-          onCopy={() => copyRequest(buildRawRequest())}
-          onFormat={formatRaw}
-          onRun={() => runRequest(buildRawRequest())}
-        />
-      ) : null}
-
-      {mode !== 'query' ? <ResponsePanel title="Metrics Response" data={response} metrics durationMs={responseDurationMs} /> : null}
-    </section>
-  );
-}
-
-function MetricsQueryMode({
-  form,
-  requestPreview,
-  catalogEvents,
-  catalogDimensions,
-  catalogLoading,
-  catalogError,
-  onChange,
-  onSelectEvent,
-  onAddGroup,
-  onAddMetric,
-  onQuickRange,
-  onRefreshCatalog,
-  onCopy,
-  onPreview,
-  onRun,
-  response,
-  responseDurationMs
-}) {
-  const [previewOpen, setPreviewOpen] = useState(false);
-  const [metricsRawOpen, setMetricsRawOpen] = useState(false);
-  const [filterRawOpen, setFilterRawOpen] = useState(false);
-  const [groupInput, setGroupInput] = useState('');
-
-  function commitGroupInput() {
-    const value = groupInput.trim();
-    if (!value) return;
-    onAddGroup(value);
-    setGroupInput('');
-  }
-
-  function removeGroup(field) {
-    onChange('groups', removeCsvValue(form.groups, field));
-  }
-
-  return (
-    <DataBrowserFrame
-      label="Metric Events"
-      items={[
-        { id: '__all', label: 'All Metrics', count: catalogEvents.length, icon: '◫' },
-        ...catalogEvents.map((eventName) => ({ id: eventName, label: eventName, icon: '∿' }))
-      ]}
-      selected={form.event || '__all'}
-      onSelect={(eventName) => onSelectEvent(eventName === '__all' ? '' : eventName)}
-      searchPlaceholder="Filter event types..."
-      emptyMessage="No metric events discovered yet."
-    >
-      <div className="metrics-data-grid h-full overflow-auto">
-        <div className="min-w-0 space-y-3">
-          <section className="panel metrics-explorer-summary">
-            <div className="min-w-0">
-              <div className="flex flex-wrap items-center gap-2">
-                <h3 className="truncate text-base font-semibold text-slate-950">{form.event || 'All Metrics'}</h3>
-                <span className="badge badge-info">{form.rangeMode === 'custom' ? 'Custom Range' : form.range}</span>
-                <span className="badge badge-muted">By {titleFromAlias(form.interval || 'none')}</span>
+    <>
+      <DataBrowserFrame
+        label="Metrics"
+        showItemCount={false}
+        items={[
+          { id: ALL_EVENTS, label: 'All Metrics', count: catalog.events.length, icon: '◫' },
+          ...catalog.events.map((event) => ({ id: EVENT_PREFIX + event, label: event, icon: '∿' }))
+        ]}
+        selected={selectedEvent ? EVENT_PREFIX + selectedEvent : ALL_EVENTS}
+        onSelect={(id) => selectEvent(id === ALL_EVENTS ? '' : id.slice(EVENT_PREFIX.length))}
+        searchPlaceholder="Filter event types..."
+        emptyMessage="No matching event types."
+      >
+        <section aria-label="Metrics workspace" className="metrics-workspace data-browser-stack min-w-0">
+          <div className="shrink-0">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-panel-line bg-slate-50 px-4 py-2">
+              <div className="flex min-w-0 flex-wrap items-center gap-2">
+                <h4 className="min-w-0 break-all font-mono text-xs font-bold text-slate-900">{selectedEvent || 'All Metrics'}</h4>
+                {currentResult ? <span className="badge badge-muted">{currentResult.form.rangeMode === 'custom' ? 'Custom Range' : currentResult.form.range} | {titleFromAlias(currentResult.form.interval || 'none')}</span> : null}
               </div>
-              <p className="mt-1 text-xs text-slate-500">Explore the current event and refine its query from the inspector.</p>
+              <div className="flex flex-wrap gap-2">
+                <button ref={queryButton} type="button" onClick={() => setQueryOpen(!queryOpen)} aria-expanded={queryOpen} aria-controls={queryOpen ? queryId : undefined} className={queryOpen ? 'btn-primary' : 'btn-secondary'}>Query</button>
+                <WorkspaceActions addLabel="Ingest Events" refreshLabel="Refresh Metrics" onAdd={() => setIngestOpen(true)} onRefresh={refreshMetrics} />
+              </div>
             </div>
-            <button type="button" onClick={onRun} disabled={!form.event} className="btn-primary shrink-0">Run Query</button>
-          </section>
+            {queryOpen ? (
+              <WorkspaceQuery
+                id={queryId}
+                title="Metrics Query"
+                request={request}
+                error={error}
+                onClose={() => { setQueryOpen(false); queryButton.current?.focus(); }}
+                onRun={() => runQuery(request, form)}
+                onReset={() => setForm(metricFormForEvent(selectedEvent))}
+                showToast={showToast}
+                collapsiblePreview
+              >
+                <MetricsQueryFields
+                  form={form}
+                  dimensions={dimensions.event === draftEvent ? dimensions : null}
+                  onChange={update}
+                  onAddGroup={addGroup}
+                  onAddMetric={addMetric}
+                  onQuickRange={(range) => setForm((current) => ({ ...current, rangeMode: 'preset', range }))}
+                />
+              </WorkspaceQuery>
+            ) : null}
+          </div>
 
-          {!form.event ? (
-            <MetricsCatalogTable events={catalogEvents} loading={catalogLoading} error={catalogError} onSelect={onSelectEvent} onRefresh={onRefreshCatalog} />
-          ) : response ? (
-            <ResponsePanel title="Metrics Results" data={response} metrics durationMs={responseDurationMs} />
+          {!selectedEvent ? (
+            <MetricsCatalogTable events={catalog.events} loading={catalog.loading} error={catalog.error} onSelect={selectEvent} />
+          ) : currentResult ? (
+            <ResponsePanel title="Metrics Results" data={currentResult.data} metrics durationMs={currentResult.durationMs} />
           ) : (
-            <section className="panel metrics-empty-results">
-              <div className="max-w-lg text-center">
-                <h3 className="text-base font-semibold text-slate-900">{form.event ? 'Explore this event' : 'Select a metric event'}</h3>
-                <p className="mt-2 text-sm text-slate-500">Choose an event from the left, configure metrics and filters, then run the query to populate the table.</p>
-                {form.event ? <button type="button" onClick={onRun} className="btn-primary mt-4">Run Query</button> : null}
-              </div>
+            <section className="p-8 text-center">
+              <h3 className="text-sm font-semibold text-slate-950">No Results Yet</h3>
+              <p className="mt-1 text-sm text-muted">Use Query to set the time window, metrics, and filters.</p>
             </section>
           )}
-        </div>
+        </section>
+      </DataBrowserFrame>
 
-        <MetricsQueryInspector
-          form={form}
-          requestPreview={requestPreview}
-          previewOpen={previewOpen}
-          metricsRawOpen={metricsRawOpen}
-          filterRawOpen={filterRawOpen}
-          groupInput={groupInput}
-          onChange={onChange}
-          onQuickRange={onQuickRange}
-          onPreview={() => {
-            if (!onPreview()) return;
-            setPreviewOpen((value) => !value);
-          }}
-          onCopy={onCopy}
-          onRun={onRun}
-          onMetricsRawOpen={setMetricsRawOpen}
-          onFilterRawOpen={setFilterRawOpen}
-          onGroupInput={setGroupInput}
-          onGroupCommit={commitGroupInput}
-          onGroupRemove={removeGroup}
-        />
-      </div>
-    </DataBrowserFrame>
+      {ingestOpen ? <MetricsIngestDialog db={activeDb} event={selectedEvent} onClose={() => setIngestOpen(false)} onSubmit={submitIngest} showToast={showToast} /> : null}
+    </>
   );
 }
 
-function MetricsCatalogTable({ events, loading, error, onSelect, onRefresh }) {
+function buildMetricQuery(db, form) {
+  if (!db) return { error: 'Select a database first.' };
+  if (!form.event.trim()) return { error: 'Enter an event name or select an event to run a query.' };
+  if (form.rangeMode === 'custom' && (!form.start || !form.end)) return { error: 'Choose a start and end for the custom time window.' };
+  try {
+    const payload = metricPayloadFromForm(form);
+    if (!Array.isArray(payload.metrics) || !payload.metrics.length || payload.metrics.some((item) => !item || typeof item !== 'object' || Array.isArray(item))) {
+      return { error: 'Metrics must be a non-empty array of objects.' };
+    }
+    if (!payload.filter || typeof payload.filter !== 'object' || Array.isArray(payload.filter)) return { error: 'Filters must be a JSON object.' };
+    return { request: { db, operation: 'metrics_query', payload } };
+  } catch (error) {
+    return { error: `Invalid metrics or filter JSON: ${error.message}` };
+  }
+}
+
+function MetricsCatalogTable({ events, loading, error, onSelect }) {
   return (
     <section className="panel overflow-hidden">
       <div className="panel-header-row">
@@ -367,7 +230,6 @@ function MetricsCatalogTable({ events, loading, error, onSelect, onRefresh }) {
           <h3 className="panel-title">Metric Event Types</h3>
           <p className="panel-subtitle">Choose an event to inspect its time-series metrics and dimensions.</p>
         </div>
-        <button type="button" onClick={onRefresh} className="btn-secondary">Refresh</button>
       </div>
       {error ? <div className="border-b border-red-100 bg-red-50 px-4 py-3 text-sm text-red-700">{error}</div> : null}
       <div className="overflow-x-auto">
@@ -397,78 +259,74 @@ function MetricsCatalogTable({ events, loading, error, onSelect, onRefresh }) {
   );
 }
 
-function MetricsQueryInspector({
-  form,
-  requestPreview,
-  previewOpen,
-  metricsRawOpen,
-  filterRawOpen,
-  groupInput,
-  onChange,
-  onQuickRange,
-  onPreview,
-  onCopy,
-  onRun,
-  onMetricsRawOpen,
-  onFilterRawOpen,
-  onGroupInput,
-  onGroupCommit,
-  onGroupRemove
-}) {
-  return (
-    <aside className="panel metrics-query-inspector">
-      <div className="panel-header-row">
-        <div>
-          <h3 className="text-sm font-semibold text-slate-950">Query Inspector</h3>
-          <p className="text-xs text-slate-500">Configure the active query.</p>
-        </div>
-        <button type="button" onClick={onPreview} className="btn-panel-menu">{previewOpen ? 'Inspector' : 'Request'}</button>
-      </div>
+function MetricsQueryFields({ form, dimensions, onChange, onAddGroup, onAddMetric, onQuickRange }) {
+  const [metricsRawOpen, setMetricsRawOpen] = useState(false);
+  const [filterRawOpen, setFilterRawOpen] = useState(false);
+  const [groupInput, setGroupInput] = useState('');
+  const groupId = useId();
 
-      {previewOpen ? (
-        <div className="space-y-3 p-3">
-          <div>
-            <div className="field-label">Request Preview</div>
-            <pre className="metrics-request-preview">{requestPreview}</pre>
-          </div>
-          <div className="flex flex-wrap gap-2">
-            <button type="button" onClick={onCopy} className="btn-secondary">Copy Request</button>
-            <button type="button" onClick={onRun} className="btn-primary">Run Query</button>
-          </div>
-        </div>
-      ) : (
-        <>
-          <InspectorSection title="Event">
-            <Field label="Event Name" value={form.event} onChange={(value) => onChange('event', value)} placeholder="api.request" />
-          </InspectorSection>
-          <InspectorSection title="Time Window">
-            <CompactTimeControls form={form} onChange={onChange} onQuickRange={onQuickRange} />
-          </InspectorSection>
-          <InspectorSection title="Metrics" action={<button type="button" onClick={() => onMetricsRawOpen(!metricsRawOpen)} className="btn-label">{metricsRawOpen ? 'Wizard' : 'JSON'}</button>}>
-            <CompactMetricsEditor value={form.metrics} rawOpen={metricsRawOpen} onChange={(value) => onChange('metrics', value)} />
-          </InspectorSection>
-          <InspectorSection title="Group By">
-            <GroupByBuilder groups={csvValues(form.groups)} value={groupInput} onInput={onGroupInput} onCommit={onGroupCommit} onRemove={onGroupRemove} />
-          </InspectorSection>
-          <InspectorSection title="Filters" action={<button type="button" onClick={() => onFilterRawOpen(!filterRawOpen)} className="btn-label">{filterRawOpen ? 'Wizard' : 'JSON'}</button>}>
-            <CompactFilterEditor value={form.filter} rawOpen={filterRawOpen} onChange={(value) => onChange('filter', value)} />
-          </InspectorSection>
-          <div className="metrics-inspector-actions"><button type="button" onClick={onRun} className="btn-primary w-full">Apply & Run Query</button></div>
-        </>
-      )}
-    </aside>
+  function commitGroupInput() {
+    const value = groupInput.trim();
+    if (!value) return;
+    onAddGroup(value);
+    setGroupInput('');
+  }
+
+  return (
+    <div className="sqlite-query-builder metrics-query-fields">
+      <div className="metrics-query-grid">
+        <section className="min-w-0 space-y-2.5">
+          <Field label="Event Name" value={form.event} onChange={(value) => onChange('event', value)} placeholder="api.request" />
+          <CompactTimeControls form={form} onChange={onChange} onQuickRange={onQuickRange} />
+        </section>
+        <section className="min-w-0 space-y-2.5">
+          <GroupByBuilder id={groupId} groups={csvValues(form.groups)} value={groupInput} onInput={setGroupInput} onCommit={commitGroupInput} onRemove={(field) => onChange('groups', removeCsvValue(form.groups, field))} />
+          <MetricsDimensionPicker dimensions={dimensions} onAddGroup={onAddGroup} onAddMetric={onAddMetric} />
+        </section>
+      </div>
+      <div className="metrics-query-grid border-t border-panel-line pt-2.5">
+        <MetricsQuerySection title="Metrics" action={<button type="button" onClick={() => setMetricsRawOpen(!metricsRawOpen)} className="btn-label">{metricsRawOpen ? 'Wizard' : 'JSON'}</button>}>
+          <CompactMetricsEditor value={form.metrics} rawOpen={metricsRawOpen} onChange={(value) => onChange('metrics', value)} />
+        </MetricsQuerySection>
+        <MetricsQuerySection title="Filters" action={<button type="button" onClick={() => setFilterRawOpen(!filterRawOpen)} className="btn-label">{filterRawOpen ? 'Wizard' : 'JSON'}</button>}>
+          <CompactFilterEditor value={form.filter} rawOpen={filterRawOpen} onChange={(value) => onChange('filter', value)} />
+        </MetricsQuerySection>
+      </div>
+    </div>
   );
 }
 
-function InspectorSection({ title, action = null, children }) {
+function MetricsQuerySection({ title, action, children }) {
   return (
-    <section className="metrics-inspector-section">
-      <div className="mb-2 flex items-center justify-between gap-2">
-        <h4 className="text-xs font-semibold uppercase tracking-wide text-slate-600">{title}</h4>
+    <section aria-label={title} className="min-w-0 space-y-2">
+      <div className="flex items-center justify-between gap-2">
+        <h4 className="field-label mb-0">{title}</h4>
         {action}
       </div>
       {children}
     </section>
+  );
+}
+
+function MetricsDimensionPicker({ dimensions, onAddGroup, onAddMetric }) {
+  if (dimensions?.error) return <p role="status" className="text-xs text-danger">{dimensions.error}</p>;
+  if (!dimensions?.items.length) return null;
+  return (
+    <details className="rounded border border-panel-line bg-white p-2.5">
+      <summary className="cursor-pointer text-xs font-semibold text-slate-800">Available Dimensions ({dimensions.items.length})</summary>
+      <div className="mt-2 max-h-40 space-y-1.5 overflow-auto">
+        {dimensions.items.map((path) => (
+          <div key={path} className="metrics-inspector-item flex-wrap">
+            <code className="min-w-0 break-all text-xs text-slate-700">{path}</code>
+            <div className="flex gap-1">
+              <button type="button" onClick={() => onAddGroup(path)} className="btn-label">Group</button>
+              <button type="button" onClick={() => onAddMetric('count', path)} className="btn-label">Count</button>
+              {looksNumericDimension(path) ? <button type="button" onClick={() => onAddMetric('avg', path)} className="btn-label-secondary">Avg</button> : null}
+            </div>
+          </div>
+        ))}
+      </div>
+    </details>
   );
 }
 
@@ -477,26 +335,27 @@ function CompactTimeControls({ form, onChange, onQuickRange }) {
   return (
     <div className="space-y-3">
       <label className="block">
-        <span className="field-label">Mode</span>
+        <span className="field-label">Time Window</span>
         <select value={form.rangeMode || 'preset'} onChange={(event) => onChange('rangeMode', event.target.value)} className="mini-select"><option value="preset">Preset Range</option><option value="custom">Custom Dates</option></select>
       </label>
       {custom ? (
-        <div className="space-y-2">
+        <div className="grid gap-2 sm:grid-cols-2">
           <label className="block"><span className="field-label">Start</span><input type="datetime-local" value={form.start || ''} onChange={(event) => onChange('start', event.target.value)} className="mini-input" /></label>
           <label className="block"><span className="field-label">End</span><input type="datetime-local" value={form.end || ''} onChange={(event) => onChange('end', event.target.value)} className="mini-input" /></label>
         </div>
       ) : (
-        <div className="flex flex-wrap gap-1.5">{quickRanges.map((range) => <button key={range} type="button" onClick={() => onQuickRange(range)} className={`btn-label ${form.range === range ? 'btn-chip-secondary' : ''}`}>{range}</button>)}</div>
+        <div className="flex flex-wrap gap-1.5">{quickRanges.map((range) => <button key={range} type="button" onClick={() => onQuickRange(range)} aria-pressed={form.range === range} className={`btn-chip ${form.range === range ? 'btn-chip-active' : ''}`}>{range}</button>)}</div>
       )}
       <div>
         <div className="field-label">Interval</div>
-        <div className="flex flex-wrap gap-1.5">{quickIntervals.map((interval) => <button key={interval} type="button" onClick={() => onChange('interval', interval)} className={`btn-label ${form.interval === interval ? 'btn-chip-secondary' : ''}`}>{titleFromAlias(interval)}</button>)}</div>
+        <div className="flex flex-wrap gap-1.5">{quickIntervals.map((interval) => <button key={interval} type="button" onClick={() => onChange('interval', interval)} aria-pressed={form.interval === interval} className={`btn-chip ${form.interval === interval ? 'btn-chip-active' : ''}`}>{titleFromAlias(interval)}</button>)}</div>
       </div>
     </div>
   );
 }
 
 function CompactMetricsEditor({ value, rawOpen, onChange }) {
+  const editorId = useId();
   const metrics = parseMetrics(value);
   const [adding, setAdding] = useState(false);
   const [draft, setDraft] = useState({ op: 'count', field: '*', alias: 'events', label: 'Events' });
@@ -510,7 +369,7 @@ function CompactMetricsEditor({ value, rawOpen, onChange }) {
     setAdding(false);
   }
 
-  if (rawOpen) return <JsonEditor value={value} onChange={onChange} minHeight="190px" />;
+  if (rawOpen) return <><label htmlFor={editorId} className="sr-only">Metrics JSON</label><JsonEditor id={editorId} value={value} onChange={onChange} minHeight="128px" className="sqlite-query-textarea" /></>;
   return (
     <div className="space-y-2">
       {metrics.map((metric, index) => (
@@ -521,18 +380,19 @@ function CompactMetricsEditor({ value, rawOpen, onChange }) {
       ))}
       {adding ? (
         <div className="metrics-inspector-editor">
-          <label><span className="field-label">Operation</span><select value={draft.op} onChange={(event) => setDraft((previous) => ({ ...previous, op: event.target.value }))} className="mini-select"><option value="count">Count</option><option value="sum">Sum</option><option value="avg">Average</option><option value="min">Minimum</option><option value="max">Maximum</option></select></label>
+          <label><span className="field-label">Operation</span><select value={draft.op} onChange={(event) => setDraft((previous) => ({ ...previous, op: event.target.value }))} className="mini-select"><option value="count">Count</option><option value="sum">Sum</option><option value="avg">Average</option><option value="min">Minimum</option><option value="max">Maximum</option><option value="distinct">Distinct</option><option value="count_distinct">Count Distinct</option></select></label>
           <Field label="Field" value={draft.field} onChange={(field) => setDraft((previous) => ({ ...previous, field }))} placeholder="* or duration_ms" />
           <Field label="Alias" value={draft.alias} onChange={(alias) => setDraft((previous) => ({ ...previous, alias }))} placeholder="requests" />
           <Field label="Label" value={draft.label} onChange={(label) => setDraft((previous) => ({ ...previous, label }))} placeholder="Requests" />
           <div className="flex gap-2"><button type="button" onClick={addMetric} className="btn-primary">Add</button><button type="button" onClick={() => setAdding(false)} className="btn-secondary">Cancel</button></div>
         </div>
-      ) : <button type="button" onClick={() => setAdding(true)} className="btn-secondary w-full">Add Metric</button>}
+      ) : <button type="button" onClick={() => setAdding(true)} className="btn-secondary">Add Metric</button>}
     </div>
   );
 }
 
 function CompactFilterEditor({ value, rawOpen, onChange }) {
+  const editorId = useId();
   const rows = filterRowsFromJson(value);
   const [adding, setAdding] = useState(false);
   const [draft, setDraft] = useState({ field: '', op: '$eq', value: '' });
@@ -544,7 +404,7 @@ function CompactFilterEditor({ value, rawOpen, onChange }) {
     setAdding(false);
   }
 
-  if (rawOpen) return <JsonEditor value={value} onChange={onChange} minHeight="170px" />;
+  if (rawOpen) return <><label htmlFor={editorId} className="sr-only">Filters JSON</label><JsonEditor id={editorId} value={value} onChange={onChange} minHeight="128px" className="sqlite-query-textarea" /></>;
   return (
     <div className="space-y-2">
       {rows.map((row, index) => (
@@ -560,30 +420,25 @@ function CompactFilterEditor({ value, rawOpen, onChange }) {
           <Field label="Value" value={draft.value} onChange={(nextValue) => setDraft((previous) => ({ ...previous, value: nextValue }))} placeholder="200 or [200, 201]" />
           <div className="flex gap-2"><button type="button" onClick={addFilter} className="btn-primary">Add</button><button type="button" onClick={() => setAdding(false)} className="btn-secondary">Cancel</button></div>
         </div>
-      ) : <button type="button" onClick={() => setAdding(true)} className="btn-secondary w-full">Add Filter</button>}
+      ) : <button type="button" onClick={() => setAdding(true)} className="btn-secondary">Add Filter</button>}
     </div>
   );
 }
 
-function MetricsModeHeader({ mode, onMode }) {
+function GroupByBuilder({ id, groups, value, onInput, onCommit, onRemove }) {
   return (
-    <DataBrowserTabs label="Metrics" tabs={modes} active={mode} onChange={onMode} />
-  );
-}
-
-function GroupByBuilder({ groups, value, onInput, onCommit, onRemove }) {
-  return (
-    <label className="block">
-      <span className="field-label">Group By</span>
-      <div className="rounded-lg border border-slate-300 bg-white p-2 focus-within:border-emerald-500 focus-within:ring-2 focus-within:ring-emerald-500/20">
+    <div>
+      <label htmlFor={id} className="field-label">Group By</label>
+      <div className="rounded-md border border-panel-line bg-white p-2 focus-within:border-primary focus-within:ring-2 focus-within:ring-primary/20">
         <div className="flex flex-wrap gap-2">
           {groups.map((group) => (
             <span key={group} className="inline-flex items-center gap-2 rounded-full bg-slate-100 px-3 py-1 text-xs font-semibold text-slate-700">
-              {group}
+              <span className="min-w-0 break-all">{group}</span>
               <button type="button" onClick={() => onRemove(group)} className="text-slate-400 hover:text-rose-600" aria-label={`Remove ${group}`}>X</button>
             </span>
           ))}
           <input
+            id={id}
             value={value}
             onChange={(event) => onInput(event.target.value)}
             onKeyDown={(event) => {
@@ -598,136 +453,78 @@ function GroupByBuilder({ groups, value, onInput, onCommit, onRemove }) {
           />
         </div>
       </div>
-    </label>
+    </div>
   );
 }
 
-function MetricsCatalogPanel({ events, dimensions, selectedEvent, loading, error, onSelectEvent, onAddGroup, onAddMetric, onRefresh }) {
-  const [search, setSearch] = useState('');
-  const term = search.trim().toLowerCase();
-  const visibleEvents = term ? events.filter((value) => value.toLowerCase().includes(term)) : events;
-  const visibleDimensions = term ? dimensions.filter((value) => value.toLowerCase().includes(term)) : dimensions;
-
-  return (
-    <section className="panel metrics-catalog-panel">
-      <div className="panel-header-row">
-        <div>
-          <h3 className="text-sm font-semibold text-slate-950">Catalog</h3>
-          <p className="text-xs text-slate-500">Discovered events and dimensions from ingested metrics.</p>
-        </div>
-        <button type="button" onClick={onRefresh} className="btn-secondary">{loading ? 'Loading...' : 'Refresh'}</button>
-      </div>
-
-      <div className="space-y-4 p-4">
-        {error ? <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-700">{error}</div> : null}
-        <label className="block">
-          <span className="field-label">Search Catalog</span>
-          <input value={search} onChange={(event) => setSearch(event.target.value)} className="mini-input" placeholder="Event or dimension" />
-        </label>
-
-        <div>
-          <div className="mb-2 flex items-center justify-between">
-            <h4 className="text-xs font-semibold uppercase tracking-wide text-slate-500">Events</h4>
-            <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-500">{events.length}</span>
-          </div>
-          <div className="max-h-48 space-y-1 overflow-auto rounded-lg border border-slate-100 bg-slate-50 p-1">
-            {visibleEvents.length ? visibleEvents.map((eventName) => (
-              <button
-                key={eventName}
-                type="button"
-                onClick={() => onSelectEvent(eventName)}
-                className={`w-full rounded-md px-3 py-2 text-left text-xs font-semibold transition ${selectedEvent === eventName ? 'bg-slate-950 text-white' : 'text-slate-700 hover:bg-white hover:text-slate-950'}`}
-              >
-                {eventName}
-              </button>
-            )) : (
-              <p className="px-3 py-6 text-center text-xs text-slate-500">{events.length ? 'No events match this search.' : 'No events discovered yet. Ingest events first or type an event manually.'}</p>
-            )}
-          </div>
-        </div>
-
-        <div>
-          <div className="mb-2 flex items-center justify-between">
-            <h4 className="text-xs font-semibold uppercase tracking-wide text-slate-500">Dimensions</h4>
-            <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-500">{dimensions.length}</span>
-          </div>
-          <div className="max-h-72 space-y-2 overflow-auto">
-            {visibleDimensions.length ? visibleDimensions.map((dimension) => (
-              <div key={dimension} className="rounded-lg border border-slate-200 bg-white p-2">
-                <button type="button" onClick={() => onAddGroup(dimension)} className="block w-full truncate text-left text-xs font-semibold text-slate-800 hover:text-primary" title={`Add ${dimension} as group`}>
-                  {dimension}
-                </button>
-                <div className="mt-2 flex flex-wrap gap-1.5">
-                  <button type="button" onClick={() => onAddGroup(dimension)} className="btn-label">Group</button>
-                  <button type="button" onClick={() => onAddMetric('count', dimension)} className="btn-label">Count</button>
-                  {looksNumericDimension(dimension) ? (
-                    <>
-                      <button type="button" onClick={() => onAddMetric('avg', dimension)} className="btn-label-secondary">Avg</button>
-                      <button type="button" onClick={() => onAddMetric('sum', dimension)} className="btn-label-secondary">Sum</button>
-                      <button type="button" onClick={() => onAddMetric('max', dimension)} className="btn-label-secondary">Max</button>
-                    </>
-                  ) : null}
-                </div>
-              </div>
-            )) : (
-              <p className="rounded-lg border border-dashed border-slate-200 px-3 py-6 text-center text-xs text-slate-500">{dimensions.length ? 'No dimensions match this search.' : 'Select an event to see its dimensions.'}</p>
-            )}
-          </div>
-        </div>
-      </div>
-    </section>
-  );
+function buildIngestRequest(db, events) {
+  return { db, operation: 'metrics_ingest', payload: { events, commit: false } };
 }
 
-function MetricsIngestMode({ value, event, onUseEvent, catalogEvents, onChange, onCopy, onRun }) {
-  function useSelectedEventSample() {
-    const events = sampleEvents.map((item) => ({ ...item, event: event || item.event }));
-    onChange(pretty(events));
+function MetricsIngestDialog({ db, event, onClose, onSubmit, showToast }) {
+  const eventsId = useId();
+  const [value, setValue] = useState(() => pretty(event ? [{ event, value: 1 }] : []));
+  const [formatError, setFormatError] = useState('');
+
+  function updateValue(next) {
+    setValue(next);
+    setFormatError('');
+  }
+
+  function validateEvents() {
+    const [events, error] = tryParseJson(value);
+    if (error) return { error: `Invalid events JSON: ${error.message}` };
+    if (!Array.isArray(events) || !events.length) return { error: 'Enter a non-empty JSON array of events.' };
+    if (events.some((item) => typeof item?.event !== 'string' || !item.event.trim())) return { error: 'Every event needs a non-empty event name.' };
+    return { events };
+  }
+
+  function formatEvents() {
+    try {
+      updateValue(formatJsonText(value));
+    } catch (error) {
+      setFormatError(error.message);
+    }
+  }
+
+  async function copyIngestRequest() {
+    const { events, error } = validateEvents();
+    if (error) return setFormatError(error);
+    try {
+      await navigator.clipboard.writeText(pretty(buildIngestRequest(db, events)));
+      setFormatError('');
+      showToast('Request copied');
+    } catch {
+      showToast('Could not copy the request', true);
+    }
   }
 
   return (
-    <section className="panel">
-      <div className="panel-header-row">
-        <div>
-          <h3 className="text-sm font-semibold text-slate-950">Events</h3>
-          <p className="text-xs text-slate-500">JSON array sent as payload.events to metrics_ingest.</p>
-        </div>
+    <WorkspaceDialog
+      icon="metrics"
+      title="Ingest Events"
+      subtitle="Append one or more metric events to the active database."
+      submitLabel="Ingest Events"
+      busyLabel="Submitting..."
+      onClose={onClose}
+      onSubmit={() => {
+        const { events, error } = validateEvents();
+        return error || onSubmit(events);
+      }}
+      wide
+    >
+      <p className="text-xs text-muted">Each object needs an <code>event</code> name. The server assigns the current UTC time if <code>ts</code> is omitted. Events may be queued before they appear in queries.</p>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <label htmlFor={eventsId} className="field-label mb-0">Events JSON</label>
         <div className="flex flex-wrap gap-2">
-          <button type="button" onClick={useSelectedEventSample} className="btn-secondary">Use Selected Event</button>
-          <button type="button" onClick={onCopy} className="btn-secondary">Copy Request</button>
-          <button onClick={onRun} className="btn-primary">Ingest Events</button>
+          <button type="button" onClick={() => updateValue(pretty([{ event: event || 'api.request', value: 1, dimensions: { endpoint: '/api', status: 200 } }]))} className="btn-secondary">Use Sample</button>
+          <button type="button" onClick={formatEvents} className="btn-secondary">Format</button>
+          <button type="button" onClick={copyIngestRequest} className="btn-secondary">Copy Request</button>
         </div>
       </div>
-      {catalogEvents.length ? (
-        <div className="flex flex-wrap gap-2 border-b border-slate-100 px-4 py-3">
-          {catalogEvents.slice(0, 12).map((eventName) => (
-            <button key={eventName} type="button" onClick={() => onUseEvent(eventName)} className={`rounded-full border px-3 py-1 text-xs font-semibold transition ${event === eventName ? 'border-slate-950 bg-slate-950 text-white' : 'border-slate-200 text-slate-600 hover:bg-slate-50'}`}>
-              {eventName}
-            </button>
-          ))}
-        </div>
-      ) : null}
-      <div className="panel-body"><JsonEditor value={value} onChange={onChange} minHeight="420px" /></div>
-    </section>
-  );
-}
-
-function MetricsRawMode({ value, onChange, onCopy, onFormat, onRun }) {
-  return (
-    <section className="panel">
-      <div className="panel-header-row">
-        <div>
-          <h3 className="text-sm font-semibold text-slate-950">Raw Request</h3>
-          <p className="text-xs text-slate-500">Send a hand-written metrics gateway request scoped to this DB.</p>
-        </div>
-        <div className="flex flex-wrap gap-2">
-          <button type="button" onClick={onFormat} className="btn-secondary">Format</button>
-          <button type="button" onClick={onCopy} className="btn-secondary">Copy Request</button>
-          <button onClick={onRun} className="btn-primary">Send Raw</button>
-        </div>
-      </div>
-      <div className="panel-body"><JsonEditor value={value} onChange={onChange} minHeight="420px" /></div>
-    </section>
+      <JsonEditor id={eventsId} value={value} onChange={updateValue} minHeight="180px" className="sqlite-query-textarea" />
+      {formatError ? <p role="alert" className="text-xs text-danger">{formatError}</p> : null}
+    </WorkspaceDialog>
   );
 }
 
@@ -759,7 +556,7 @@ function csvValues(current) {
 
 function parseMetrics(metricsText) {
   const [parsed, error] = tryParseJson(metricsText, []);
-  return !error && Array.isArray(parsed) ? parsed : [];
+  return !error && Array.isArray(parsed) ? parsed.filter((metric) => metric && typeof metric === 'object' && !Array.isArray(metric)) : [];
 }
 
 function addMetricToText(metricsText, op, field) {
@@ -791,7 +588,7 @@ function filterRowsFromJson(filterText) {
   if (error || !parsed || Array.isArray(parsed) || typeof parsed !== 'object') return [];
   return Object.entries(parsed).map(([field, condition]) => {
     if (condition && !Array.isArray(condition) && typeof condition === 'object') {
-      const [[op, rawValue]] = Object.entries(condition);
+      const [[op, rawValue] = []] = Object.entries(condition);
       return { field, op: op || '$eq', value: stringifyFilterValue(rawValue) };
     }
     return { field, op: '$eq', value: stringifyFilterValue(condition) };

@@ -569,7 +569,7 @@ function AddValueMenu({ label, onAdd, primary = false, compact = false }) {
             ))}
           </div>
         </>
-      , document.body) : null}
+      , buttonRef.current?.closest('dialog[open]') || document.body) : null}
     </div>
   );
 }

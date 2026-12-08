@@ -1,6 +1,6 @@
 import { pretty, tryParseJson } from '../lib/format.js';
 
-export function JsonEditor({ value, onChange, minHeight = '320px', readOnly = false }) {
+export function JsonEditor({ id, value, onChange, minHeight = '320px', readOnly = false, className }) {
   function onKeyDown(event) {
     if (readOnly) return;
     if (event.key !== 'Tab') return;
@@ -58,12 +58,13 @@ export function JsonEditor({ value, onChange, minHeight = '320px', readOnly = fa
 
   return (
     <textarea
+      id={id}
       value={value}
       onChange={(e) => onChange(e.target.value)}
       onKeyDown={onKeyDown}
       readOnly={readOnly}
       spellCheck="false"
-      className={`w-full resize-y rounded-lg border border-slate-300 bg-slate-950 p-4 font-mono text-sm leading-6 text-slate-100 outline-none ring-0 transition focus:border-primary focus:ring-2 focus:ring-primary/25 ${readOnly ? 'cursor-default opacity-95' : ''}`}
+      className={className ?? `w-full resize-y rounded-lg border border-slate-300 bg-slate-950 p-4 font-mono text-sm leading-6 text-slate-100 outline-none ring-0 transition focus:border-primary focus:ring-2 focus:ring-primary/25 ${readOnly ? 'cursor-default opacity-95' : ''}`}
       style={{ minHeight }}
     />
   );

@@ -24,6 +24,7 @@ pub struct KongodbConfig {
     pub write_queue: WriteQueueConfig,
     pub runtime: RuntimeConfig,
     pub identity_create_max_batch: usize,
+    pub fts_default_enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -442,6 +443,7 @@ impl KongodbConfig {
             system_catalog: SystemCatalogConfig {
                 retention_days: env_u64("KOKOADB_SYSTEM_RETENTION_DAYS").unwrap_or(14),
             },
+            fts_default_enabled: env_bool("KOKOADB_FTS_DEFAULT_ENABLED").unwrap_or(true),
             identity_create_max_batch: env_usize("KOKOADB_IDENTITY_CREATE_MAX_BATCH")
                 .unwrap_or(500)
                 .max(1),

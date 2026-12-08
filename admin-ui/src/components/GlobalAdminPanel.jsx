@@ -1,106 +1,158 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { useAdmin } from '../context/AdminContext.jsx';
-import { Field } from './SettingsPanel.jsx';
-import { PageHeader } from './Layout.jsx';
+import { titleFromAlias } from '../lib/format.js';
+import { DataBrowserFrame } from './DataBrowserFrame.jsx';
+import { InstanceHeader } from './InstanceHeader.jsx';
+import { KokoaIcon } from './KokoaIcon.jsx';
 import { ResponsePanel } from './ResponsePanel.jsx';
+import { Field } from './SettingsPanel.jsx';
 import { SystemCatalogPanel } from './SystemCatalogPanel.jsx';
+import { SystemStoragePanel } from './SystemStoragePanel.jsx';
+
+const SECTIONS = [
+  { id: 'inventory', label: 'Inventory', icon: 'database', description: 'Find databases and inspect the available gateway operations.' },
+  { id: 'databases', label: 'Database Helpers', icon: 'data', description: 'Check or create a database without opening its workspace.' },
+  { id: 'catalog', label: 'System Catalog', icon: 'stats', description: 'Inspect inventory, historical snapshots, and catalog events.' },
+  { id: 'storage', label: 'Storage', icon: 'folder', description: 'Inspect where this instance stores data locally and on S3.' },
+  { id: 'cleanup', label: 'Maintenance', icon: 'admin', description: 'Remove stale temporary artifacts from this instance.' }
+];
 
 export function GlobalAdminPanel({ setPage }) {
+  const { connectionStorageKey } = useAdmin();
+  return <GlobalAdminWorkspace key={connectionStorageKey} setPage={setPage} />;
+}
+
+function GlobalAdminWorkspace({ setPage }) {
   const { gateway, runStatusCall, showToast, ping, openDocs } = useAdmin();
   const [dbName, setDbName] = useState('');
   const [cleanupSecs, setCleanupSecs] = useState('600');
-  const [response, setResponse] = useState(null);
-  const [durationMs, setDurationMs] = useState(null);
-  const [view, setView] = useState('tools');
+  const [result, setResult] = useState(null);
+  const [running, setRunning] = useState('');
+  const [view, setView] = useState('inventory');
+  const resultRef = useRef(null);
+  const section = SECTIONS.find((item) => item.id === view);
+  const showResult = ['inventory', 'databases', 'cleanup'].includes(view);
+  const seconds = Number(cleanupSecs || 600);
 
-  async function run(body, successMessage) {
-    const startedAt = performance.now();
-    const data = await runStatusCall(() => gateway(body));
-    setDurationMs(performance.now() - startedAt);
-    setResponse(data);
-    if (data && successMessage) showToast(successMessage);
-    return data;
+  async function run(body, message) {
+    const label = titleFromAlias(body.operation);
+    const start = performance.now();
+    let failure;
+    setRunning(label);
+    try {
+      const response = await runStatusCall(async () => {
+        try {
+          return await gateway(body);
+        } catch (error) {
+          failure = { status: 'error', message: error.message || 'Request failed' };
+          throw error;
+        }
+      });
+      setResult({ label, response: response ?? failure, durationMs: performance.now() - start });
+      if (response && message) showToast(message);
+    } finally {
+      setRunning('');
+    }
+  }
+
+  function inventoryAction(operation) {
+    return run({ operation, payload: {} });
+  }
+
+  function dbAction(operation, message) {
+    return run({ db: dbName.trim(), operation, payload: {} }, message);
   }
 
   return (
-    <section>
-      <PageHeader
-        eyebrow="Instance"
-        title="Admin"
-        description="Instance-wide tools, durable system catalog, and actions that are not tied to one selected database. Runtime charts live under Metrics."
-        actions={<><button onClick={ping} className="btn-secondary">Ping</button><button onClick={openDocs} className="btn-secondary">Open Docs</button><button onClick={() => setPage?.('metrics')} className="btn-primary">Open Metrics</button></>}
+    <section aria-label="System Admin" className="space-y-3">
+      <InstanceHeader
+        title="System Admin"
+        icon="admin"
+        description="Manage this instance, its databases, and its storage."
+        actions={
+          <>
+            <button type="button" className="btn-secondary" onClick={ping}>Ping</button>
+            <button type="button" className="btn-secondary" onClick={openDocs}>Open Docs</button>
+            <button type="button" className="btn-secondary" onClick={() => setPage('metrics')}>System Metrics</button>
+          </>
+        }
       />
+      <DataBrowserFrame
+        label="Admin Sections"
+        className="admin-workspace instance-admin-frame"
+        items={SECTIONS.map((item) => ({ ...item, icon: <KokoaIcon name={item.icon} /> }))}
+        selected={view}
+        onSelect={setView}
+        showItemCount={false}
+        searchable={false}
+      >
+        <div className="admin-workspace-toolbar">
+          <div><h3>{section.label}</h3><p>{section.description}</p></div>
+          {showResult && result ? <button type="button" className="btn-secondary" onClick={() => resultRef.current?.focus()}>View Last Result</button> : null}
+        </div>
+        <div className="admin-workspace-body">
+          {view === 'catalog' ? <SystemCatalogPanel /> : null}
+          {view === 'storage' ? <SystemStoragePanel /> : null}
+          {showResult ? (
+            <>
+              <fieldset disabled={Boolean(running)} className="admin-workspace-tools">
+                {view === 'inventory' ? (
+                  <section className="panel admin-group">
+                    <div className="panel-header-row"><h4>Discovery</h4></div>
+                    <AdminAction label="List All Databases" detail="Discover loaded, local, and remote-known databases." onRun={() => inventoryAction('list_all_dbs')} />
+                    <AdminAction label="List Loaded Databases" detail="Show databases currently open on this instance." onRun={() => inventoryAction('list_dbs')} />
+                    <AdminAction label="List Commands" detail="Show all supported gateway operation names." onRun={() => inventoryAction('list_commands')} />
+                  </section>
+                ) : null}
+                {view === 'databases' ? (
+                  <section className="panel admin-group">
+                    <div className="panel-header-row"><h4>Database Path</h4></div>
+                    <div className="admin-form">
+                      <Field label="Database Path" value={dbName} onChange={setDbName} placeholder="tenant/app.main" />
+                      <div className="admin-form-footer">
+                        <button type="button" disabled={!dbName.trim()} onClick={() => dbAction('db_exists')} className="btn-secondary">Check If Exists</button>
+                        <button type="button" disabled={!dbName.trim()} onClick={() => dbAction('create_db', 'Database created')} className="btn-primary">Create Database</button>
+                      </div>
+                    </div>
+                  </section>
+                ) : null}
+                {view === 'cleanup' ? (
+                  <section className="panel admin-group admin-group-danger">
+                    <div className="panel-header-row"><h4>Temporary Artifacts</h4></div>
+                    <div className="admin-form">
+                      <Field label="Older Than (Seconds)" type="number" value={cleanupSecs} onChange={setCleanupSecs} placeholder="600" />
+                      <div className="admin-form-footer">
+                        <p>Only temporary artifacts older than this threshold are removed.</p>
+                        <button type="button" disabled={!Number.isSafeInteger(seconds) || seconds < 0} className="btn-danger" onClick={() => {
+                          if (window.confirm(`Remove temporary artifacts older than ${seconds} seconds?`)) {
+                            void run({ operation: 'cleanup_temp_artifacts', payload: { older_than_secs: seconds } }, 'Temporary artifact cleanup completed');
+                          }
+                        }}>Clean Up Temporary Artifacts</button>
+                      </div>
+                    </div>
+                  </section>
+                ) : null}
+              </fieldset>
 
-      <div className="mb-4 flex flex-wrap items-center gap-2 rounded-md border border-neutral/20 bg-white p-1">
-        <button type="button" onClick={() => setView('tools')} className={`btn-tab ${view === 'tools' ? 'btn-tab-active' : 'btn-tab-idle'}`}>Admin Tools</button>
-        <button type="button" onClick={() => setView('catalog')} className={`btn-tab ${view === 'catalog' ? 'btn-tab-active' : 'btn-tab-idle'}`}>System Catalog</button>
-      </div>
-
-      {view === 'catalog' ? <SystemCatalogPanel /> : null}
-
-      {view === 'tools' ? (
-      <div className="grid gap-4 xl:grid-cols-3">
-        <section className="panel xl:col-span-2">
-          <div className="panel-header">
-            <h3 className="text-sm font-semibold text-slate-950">Inventory</h3>
-            <p className="text-xs text-slate-500">Discover databases known to this instance and inspect available commands.</p>
-          </div>
-          <div className="grid gap-3 p-4 md:grid-cols-2">
-            <AdminAction title="List All DBs" description="Union of loaded, local, and remote-known DBs." onRun={() => run({ operation: 'list_all_dbs', payload: {} })} />
-            <AdminAction title="List Loaded DBs" description="DBs currently open/active in this instance." onRun={() => run({ operation: 'list_dbs', payload: {} })} />
-            <AdminAction title="List Commands" description="All supported gateway operation names." onRun={() => run({ operation: 'list_commands', payload: {} })} />
-            <AdminAction title="Open Metrics" description="View uptime, request rates, memory, queues, and traffic chart." onRun={() => setPage?.('metrics')} buttonLabel="Open" />
-          </div>
-        </section>
-
-        <section className="panel">
-          <div className="panel-header">
-            <h3 className="text-sm font-semibold text-slate-950">Database Helpers</h3>
-            <p className="text-xs text-slate-500">Create or check a DB without entering the DB workspace first.</p>
-          </div>
-          <div className="space-y-3 p-4">
-            <Field label="DB" value={dbName} onChange={setDbName} placeholder="tenant/app.main" />
-            <div className="flex flex-wrap gap-2">
-              <button onClick={() => dbName ? run({ db: dbName, operation: 'db_exists', payload: {} }) : showToast('DB is required', true)} className="btn-secondary">Check Exists</button>
-              <button onClick={() => dbName ? run({ db: dbName, operation: 'create_db', payload: {} }, 'DB created') : showToast('DB is required', true)} className="btn-primary">Create DB</button>
-            </div>
-          </div>
-        </section>
-
-        <section className="panel">
-          <div className="panel-header">
-            <h3 className="text-sm font-semibold text-slate-950">Cleanup</h3>
-            <p className="text-xs text-slate-500">Remove stale temp artifacts from the instance data directory.</p>
-          </div>
-          <div className="space-y-3 p-4">
-            <Field label="Older Than Seconds" value={cleanupSecs} onChange={setCleanupSecs} placeholder="600" />
-            <button onClick={() => run({ operation: 'cleanup_temp_artifacts', payload: { older_than_secs: Number(cleanupSecs || 600) } }, 'Cleanup queued')} className="btn-danger">Cleanup Temp Artifacts</button>
-          </div>
-        </section>
-
-        <section className="panel xl:col-span-2">
-          <div className="panel-header">
-            <h3 className="text-sm font-semibold text-slate-950">Last Result</h3>
-            <p className="text-xs text-slate-500">Raw response from the latest global admin operation.</p>
-          </div>
-          <ResponsePanel data={response || { status: 'idle', message: 'Run an admin action to see a response.' }} durationMs={durationMs} />
-        </section>
-      </div>
-      ) : null}
+              <p role="status" className={running ? 'text-sm text-slate-700' : 'sr-only'}>{running ? `Running ${running}…` : result ? `${result.label} ${result.response?.status === 'error' ? 'failed' : 'finished'}.` : ''}</p>
+              {result ? (
+                <div ref={resultRef} tabIndex={-1} className="admin-result">
+                  <ResponsePanel title={`Last Result: ${result.label}`} data={result.response} durationMs={result.durationMs} workspace />
+                </div>
+              ) : null}
+            </>
+          ) : null}
+        </div>
+      </DataBrowserFrame>
     </section>
   );
 }
 
-function AdminAction({ title, description, onRun, buttonLabel = 'Run' }) {
+function AdminAction({ label, detail, onRun }) {
   return (
-    <div className="mini-card">
-      <div className="flex items-start justify-between gap-3">
-        <div>
-          <h4 className="text-sm font-semibold text-slate-950">{title}</h4>
-          <p className="mt-1 text-xs text-slate-500">{description}</p>
-        </div>
-        <button onClick={onRun} className="btn-label-secondary">{buttonLabel}</button>
-      </div>
+    <div className="admin-action">
+      <p>{detail}</p>
+      <button type="button" onClick={onRun} className="btn-secondary">{label}</button>
     </div>
   );
 }

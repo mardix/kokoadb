@@ -223,6 +223,7 @@ async fn list_commands() -> AppResult<GatewayResponse> {
         "list_commands",
         "list_dbs",
         "list_all_dbs",
+        "system_get_storage_info",
         "system_get_inventory",
         "system_refresh_inventory",
         "purge_system_db",
@@ -345,18 +346,16 @@ async fn list_dbs(state: &AppState) -> AppResult<GatewayResponse> {
 }
 
 async fn list_all_dbs(state: &AppState) -> AppResult<GatewayResponse> {
-    let dbs = state.db_manager.list_all_db_paths().await?;
+    let dbs = state.db_manager.list_all_db_locations().await?;
+    let loaded: HashSet<_> = state.db_manager.list_active_db_paths().into_iter().collect();
     let mut items = Vec::<Value>::with_capacity(dbs.len());
-    for db in dbs {
-        let loaded = state.db_manager.is_db_loaded(&db);
+    for (db, on_s3) in dbs {
         let local_size_bytes = state.db_manager.db_local_file_size_bytes(&db).await?;
-        let on_local = state.db_manager.db_exists_local_only(&db).await?;
-        let on_s3 = state.db_manager.db_exists_remote_only(&db).await?;
         items.push(json!({
             "db": db,
-            "loaded": loaded,
+            "loaded": loaded.contains(&db),
             "local_size_bytes": local_size_bytes,
-            "on_local": on_local,
+            "on_local": local_size_bytes.is_some(),
             "on_s3": on_s3
         }));
     }
@@ -364,6 +363,15 @@ async fn list_all_dbs(state: &AppState) -> AppResult<GatewayResponse> {
         "count": items.len(),
         "items": items
     }))))
+}
+
+async fn system_get_storage_info(
+    state: &AppState,
+    req: GatewayRequest,
+) -> AppResult<GatewayResponse> {
+    reject_operation_payload_options(&req.payload, "system_get_storage_info")?;
+    let info = state.db_manager.storage_info().await;
+    Ok(GatewayResponse::ok(Some(json!(info))))
 }
 
 async fn system_get_inventory(state: &AppState, req: GatewayRequest) -> AppResult<GatewayResponse> {
@@ -1520,7 +1528,10 @@ fn system_db_record_to_json(record: SystemDbRecord) -> Value {
     })
 }
 
-async fn get_system_config(conn: &libsql::Connection) -> AppResult<GatewayResponse> {
+async fn get_system_config(
+    conn: &libsql::Connection,
+    sql_connection: Option<&crate::sql_wire::SqlConnectionInfo>,
+) -> AppResult<GatewayResponse> {
     let mut rows = conn
         .query(
             "SELECT key, value, updated_at
@@ -1555,7 +1566,8 @@ async fn get_system_config(conn: &libsql::Connection) -> AppResult<GatewayRespon
 
     Ok(GatewayResponse::ok(Some(json!({
         "count": items.len(),
-        "items": items
+        "items": items,
+        "sql_connection": sql_connection
     }))))
 }
 

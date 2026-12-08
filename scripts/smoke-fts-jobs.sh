@@ -83,6 +83,7 @@ KOKOADB_STORAGE_MODE="local" \
 KOKOADB_DATA_DIR="$DATA_DIR" \
 KOKOADB_BASE_PATH="$BASE_PATH" \
 KOKOADB_AUTH_MODE="none" \
+KOKOADB_FTS_DEFAULT_ENABLED="true" \
 "$BIN" >"$LOG_FILE" 2>&1 &
 PID=$!
 cleanup() {
@@ -91,7 +92,7 @@ cleanup() {
 trap cleanup EXIT
 
 for _ in $(seq 1 40); do
-  if curl -sS -o /dev/null "$BASE_URL/ping"; then
+  if curl -fsS -o /dev/null "$BASE_URL${BASE_PATH}/ping" 2>/dev/null; then
     break
   fi
   sleep 0.25
@@ -103,18 +104,28 @@ assert_contains "$CREATE" '"status":"success"' "create_db should succeed"
 INSERT="$(curl -sS -X POST "$GATEWAY_URL" -H 'content-type: application/json' -d '{"db":"ftsdb","operation":"insert","namespace":"docs","payload":{"data":{"_id":"d1","title":"Hello FTS world"}}}')"
 assert_contains "$INSERT" '"status":"success"' "insert should succeed"
 
-echo "[5/10] get_system_config should show fts disabled by default at db-level"
+echo "[5/10] search works immediately on explicit and implicit creation"
 CFG1="$(curl -sS -X POST "$GATEWAY_URL" -H 'content-type: application/json' -d '{"db":"ftsdb","operation":"get_system_config","payload":{}}')"
 assert_contains "$CFG1" '"key":"fts_enabled"' "system config should include fts_enabled"
-assert_contains "$CFG1" '"value":"0"' "fts_enabled should default to 0"
+assert_contains "$CFG1" '"value":"1"' "fts_enabled should default to 1"
+SEARCH_NEW="$(curl -sS -X POST "$GATEWAY_URL" -H 'content-type: application/json' -d '{"db":"ftsdb","operation":"query","namespace":"docs","payload":{"search":"Hello"}}')"
+assert_contains "$SEARCH_NEW" '"_id":"d1"' "search should return inserted doc without reindex"
+IMPLICIT="$(curl -sS -X POST "$GATEWAY_URL" -H 'content-type: application/json' -d '{"db":"ftsimplicit","operation":"insert","namespace":"docs","payload":{"commit":true,"data":{"_id":"first","title":"First searchable document"}}}')"
+assert_contains "$IMPLICIT" '"status":"success"' "first insert should create the database"
+SEARCH_FIRST="$(curl -sS -X POST "$GATEWAY_URL" -H 'content-type: application/json' -d '{"db":"ftsimplicit","operation":"query","namespace":"docs","payload":{"search":"searchable"}}')"
+assert_contains "$SEARCH_FIRST" '"_id":"first"' "first insert should be indexed without reindex"
 
 echo "[6/10] search should fail while db fts flag is disabled"
+DISABLE="$(curl -sS -X POST "$GATEWAY_URL" -H 'content-type: application/json' -d '{"db":"ftsdb","operation":"enable_fts_index","payload":{"enable":false}}')"
+assert_contains "$DISABLE" '"fts_enabled":false' "enable_fts_index should set flag false"
 SEARCH_DISABLED="$(curl -sS -X POST "$GATEWAY_URL" -H 'content-type: application/json' -d '{"db":"ftsdb","operation":"query","namespace":"docs","payload":{"search":"Hello"}}')"
 assert_contains "$SEARCH_DISABLED" 'search is disable: db_config.fts_enabled=false' "search disabled message should match"
 
 echo "[7/10] enable fts flag + queue reindex job"
 ENABLE="$(curl -sS -X POST "$GATEWAY_URL" -H 'content-type: application/json' -d '{"db":"ftsdb","operation":"enable_fts_index","payload":{"enable":true}}')"
 assert_contains "$ENABLE" '"fts_enabled":true' "enable_fts_index should set flag true"
+SEARCH_REENABLED="$(curl -sS -X POST "$GATEWAY_URL" -H 'content-type: application/json' -d '{"db":"ftsdb","operation":"query","namespace":"docs","payload":{"search":"Hello"}}')"
+assert_contains "$SEARCH_REENABLED" '"_id":"d1"' "re-enabling should reuse the existing index"
 REINDEX="$(curl -sS -X POST "$GATEWAY_URL" -H 'content-type: application/json' -d '{"db":"ftsdb","operation":"reindex_fts","payload":{}}')"
 assert_contains "$REINDEX" '"job_type":"reindex_fts"' "reindex_fts should enqueue job"
 REINDEX_JOB_ID="$(echo "$REINDEX" | extract_job_id)"
@@ -134,6 +145,7 @@ DROP_JOB_ID="$(echo "$DROP" | extract_job_id)"
 [[ -n "$DROP_JOB_ID" ]] || { echo "missing drop job_id" >&2; exit 1; }
 DROP_JOB="$(curl -sS -X POST "$GATEWAY_URL" -H 'content-type: application/json' -d "{\"db\":\"ftsdb\",\"operation\":\"get_job\",\"payload\":{\"job_id\":\"$DROP_JOB_ID\"}}")"
 assert_contains "$DROP_JOB" '"job_type":"drop_fts_index"' "get_job should return fts drop job"
+poll_job_status "ftsdb" "$DROP_JOB_ID" "completed" >/dev/null
 LIST_FTS_JOBS="$(curl -sS -X POST "$GATEWAY_URL" -H 'content-type: application/json' -d '{"db":"ftsdb","operation":"list_jobs","payload":{"job_type":"reindex_fts","limit":5}}')"
 assert_contains "$LIST_FTS_JOBS" '"job_type":"reindex_fts"' "list_jobs should include fts reindex jobs"
 

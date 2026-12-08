@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { pretty } from '../lib/format.js';
 import { bestRows, flattenRow, formatCell, metricRows, rowColumns } from '../lib/results.js';
 
-export function ResponsePanel({ title = 'Response', data, metrics = false, durationMs = null }) {
+export function ResponsePanel({ title = 'Response', data, metrics = false, durationMs = null, workspace = false }) {
   const [view, setView] = useState('table');
   const [pageSize, setPageSize] = useState(10);
   const [page, setPage] = useState(1);
@@ -29,21 +29,21 @@ export function ResponsePanel({ title = 'Response', data, metrics = false, durat
   }
 
   return (
-    <section className="panel">
+    <section className={workspace ? 'gateway-query-response' : 'panel'} aria-label={workspace ? title : undefined}>
       <div className="panel-header-row">
         <div>
           <h3 className="text-sm font-semibold text-slate-950">{title}</h3>
           <p className="text-xs text-slate-500">
-            {rows.length
+            {workspace && !data ? 'Waiting for a request' : rows.length
               ? `${rows.length} table row${rows.length === 1 ? '' : 's'}`
               : 'No table rows detected'}
             {durationMs !== null && durationMs !== undefined ? <span className="ml-2 font-mono text-emerald-700">Completed in {formatDuration(durationMs)}</span> : null}
           </p>
         </div>
-        <div className="flex flex-wrap items-center gap-3">
-          <button onClick={copyResponse} disabled={!data} className="btn-secondary">Copy</button>
+        <div className="flex min-w-0 flex-wrap items-center gap-3">
+          <button onClick={copyResponse} disabled={!data} className="btn-secondary">{workspace ? 'Copy Response' : 'Copy'}</button>
           {hasTableRows ? (
-            <div className="flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600">
+            <div className="flex min-w-0 flex-wrap items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600">
               <span className="font-semibold text-slate-700">Page size</span>
               <select
                 value={pageSize}
@@ -52,7 +52,7 @@ export function ResponsePanel({ title = 'Response', data, metrics = false, durat
               >
                 {[10, 25, 50, 100, 250].map((option) => <option key={option} value={option}>{option}</option>)}
               </select>
-              <span className="font-mono text-slate-500">
+              <span className="whitespace-nowrap font-mono text-slate-500">
                 {Math.min(pageStart + 1, rows.length)}-{Math.min(pageStart + pageSize, rows.length)} of {rows.length}
               </span>
               <div className="flex items-center gap-1">
@@ -62,15 +62,25 @@ export function ResponsePanel({ title = 'Response', data, metrics = false, durat
               </div>
             </div>
           ) : null}
-          <div className="rounded-lg bg-slate-100 p-1">
-          {hasTableRows ? <button onClick={() => setView('table')} className={tabClass(view === 'table')}>Table</button> : null}
-          {hasChart ? <button onClick={() => setView('chart')} className={tabClass(view === 'chart')}>Chart</button> : null}
-          <button onClick={() => setView('json')} className={tabClass(view === 'json')}>JSON</button>
-          </div>
+          {!workspace || data ? (
+            <div className="rounded-lg bg-slate-100 p-1">
+              {hasTableRows ? <button onClick={() => setView('table')} className={tabClass(view === 'table')}>Table</button> : null}
+              {hasChart ? <button onClick={() => setView('chart')} className={tabClass(view === 'chart')}>Chart</button> : null}
+              <button onClick={() => setView('json')} className={tabClass(view === 'json')}>JSON</button>
+            </div>
+          ) : null}
         </div>
       </div>
-      <div className="max-h-[48vh] overflow-auto p-4">
-        {view === 'json' || !hasTableRows ? <pre className="rounded-lg bg-slate-950 p-4 font-mono text-xs leading-5 text-slate-100">{pretty(data || {})}</pre> : null}
+      <div className={workspace ? 'gateway-query-response-body' : 'max-h-[48vh] overflow-auto p-4'}>
+        {workspace && !data ? (
+          <p className="gateway-query-empty">Send a request to see its result here.</p>
+        ) : view === 'json' || !hasTableRows ? (
+          <pre
+            className={workspace ? 'gateway-query-json-output' : 'rounded-lg bg-slate-950 p-4 font-mono text-xs leading-5 text-slate-100'}
+            aria-label={workspace ? 'Response JSON' : undefined}
+            tabIndex={workspace ? 0 : undefined}
+          >{pretty(data || {})}</pre>
+        ) : null}
         {view === 'chart' && hasChart ? <MetricsChart model={chartModel} /> : null}
         {view === 'table' && hasTableRows ? <DataTable rows={pagedRows} data={data} page={page} pageCount={pageCount} totalRows={rows.length} pageStart={pageStart} pageSize={pageSize} /> : null}
       </div>

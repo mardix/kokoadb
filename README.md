@@ -1,16 +1,16 @@
-# Kokoadb
+# KDB
 
-**Kokoadb** is a fast and lightweight data platform built in Rust on LibSQL/SQLite. It runs locally, in Docker, or with S3-backed storage, and it's exposed as a single RPC-style HTTP endpoint: JSON in, JSON out.
+**KDB** is a fast and lightweight data platform built in Rust on LibSQL/SQLite. It runs locally, in Docker, or with S3-backed storage. Its primary interface is a single JSON-over-HTTP RPC endpoint, with an optional read-only listener for PostgreSQL-compatible SQL clients.
 
 One consistent JSON API, seven capabilities:
 
 | | |
 |---|---|
 | **Data** | Schemaless JSON in namespaces. Filters, joins, aggregation, projection, TTL, soft delete, and transactions. |
-| **Identity** | User records, provider links, statuses, and token hashes. Your app authenticates; Kokoadb stores the state. |
+| **Identity** | User records, provider links, statuses, and token hashes. Your app authenticates; KDB stores the state. |
 | **Files** | Metadata registry for objects stored elsewhere: ownership, location, hashes, expiry, deletion state. |
 | **Search** | Full-text search (FTS5) over live documents, with background indexing. |
-| **SQL** | Parameterized SQL against your own tables in the same database, plus table and schema discovery. Uses SQLite |
+| **SQL** | Run parameterized SQLite queries and manage your own tables over HTTP, or browse and query them read-only from DBeaver and `psql` via the PostgreSQL wire protocol. |
 | **Metrics** | Event ingest with bucketed, grouped aggregation over rolling and calendar ranges. |
 | **Admin** | Backups, snapshots, S3 sync, JSONL import/export, background jobs, and a built-in Admin UI. |
 
@@ -20,6 +20,7 @@ One consistent JSON API, seven capabilities:
 
 - [Install and run](#install-and-run)
 - [HTTP endpoints](#http-endpoints)
+- [PostgreSQL client access](#postgresql-client-access)
 - [Request envelope](#request-envelope)
 - [Operations](#operations)
 - [Configuration](#configuration)
@@ -73,6 +74,14 @@ All routes sit under `KOKOADB_BASE_PATH` (default `/_/kdb`).
 | `GET` | `/admin/` | Admin UI, when enabled. | Basic |
 
 `KOKOADB_AUTH_MODE=access_key` requires a non-empty `KOKOADB_ACCESS_KEY`. `KOKOADB_AUTH_MODE=none` disables authentication for trusted local development. HTTP Basic credentials are only transport-safe behind TLS.
+
+## PostgreSQL client access
+
+The PostgreSQL wire listener is off by default and runs on its own TCP port. For local use, set `KOKOADB_SQL_BIND=127.0.0.1:6544` and a separate `KOKOADB_SQL_PASSWORD`, then restart KDB.
+
+In DBeaver, select the **PostgreSQL** driver and connect to `127.0.0.1:6544` as `kokoa`. Use an existing KDB database path, such as `myapp/main`, in the **Database** field. You can copy a password-free JDBC URL or PostgreSQL URI from the database's **Admin > External SQL** page.
+
+The listener runs **read-only SQLite SQL** against user-created tables. For writes or schema changes, use `sql_execute` over HTTP. See the [PostgreSQL wire reference](DOCUMENTATION.md#postgresql-wire-protocol) for `psql`, TLS, Docker, and query limits.
 
 ## Request envelope
 
@@ -148,7 +157,7 @@ Named, durable, one-time conditional mutations evaluated at a scheduled time.
 
 ### Identity
 
-Stores login-related metadata. Kokoadb does not authenticate users; see [Scope and boundaries](#scope-and-boundaries).
+Stores login-related metadata. KDB does not authenticate users; see [Scope and boundaries](#scope-and-boundaries).
 
 | Operation | Description |
 |---|---|
@@ -256,12 +265,12 @@ See [Deployment](DOCUMENTATION.md#deployment) for the production checklist and C
 
 ## Scope and boundaries
 
-Kokoadb deliberately stops short in four places.
+KDB deliberately stops short in four places.
 
-- **Authentication.** The Identity store holds users, providers, statuses, and token hashes. It never verifies a password, validates an OAuth token, issues a session, or enforces permissions. The application does that and calls Kokoadb to record the result.
+- **Authentication.** The Identity store holds users, providers, statuses, and token hashes. It never verifies a password, validates an OAuth token, issues a session, or enforces permissions. The application does that and calls KDB to record the result.
 - **File bytes.** The File catalog tracks metadata about objects stored elsewhere. It never uploads, downloads, moves, or deletes actual files.
 - **Concurrent writers.** Per-database write coordinators serialize mutations, and writer leases apply in both S3 topologies. S3 mode provides durability, snapshots, and recovery rather than multi-master writes.
-- **Horizontal scale.** Kokoadb runs on one node and does not shard across machines.
+- **Horizontal scale.** KDB runs on one node and does not shard across machines.
 
 ## Development
 
@@ -278,6 +287,6 @@ Kokoadb deliberately stops short in four places.
 
 ## License
 
-Kokoadb is licensed under the **MIT License**.
+KDB is licensed under the **MIT License**.
 
 Copyright (c) 2026 Singlebase. All rights reserved.

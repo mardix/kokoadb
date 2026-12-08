@@ -19,7 +19,7 @@ use libsql::{Builder, Connection};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use crate::config::{ReplicationMode, S3Config, S3Credentials};
+use crate::config::{ReplicationMode, S3Config, S3Credentials, S3Topology};
 use crate::error::{AppError, AppResult};
 use crate::storage::auto_index::{AutoIndexDbReport, run_auto_index_for_conn};
 use crate::storage::backup::AutoBackupCycleReport;
@@ -40,7 +40,7 @@ use uuid::Uuid;
 pub struct S3WalEngine {
     base_path: Arc<String>,
     cfg: Arc<S3Config>,
-    fts_enabled: bool,
+    fts_default_enabled: bool,
     max_active_dbs: usize,
     conns: Arc<DashMap<String, Connection>>,
     last_accessed: Arc<DashMap<String, u64>>,
@@ -63,6 +63,15 @@ pub struct TierSyncStatus {
     pub snapshot_id: Option<String>,
     pub updated_at: Option<String>,
     pub compaction_watermark: Option<u64>,
+}
+
+#[derive(Serialize)]
+pub struct S3StorageInfo {
+    pub uri: String,
+    pub region: String,
+    pub topology: S3Topology,
+    pub replication_mode: ReplicationMode,
+    pub remote_sync_interval_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -174,7 +183,12 @@ struct QueuedWalRecord {
 }
 
 impl S3WalEngine {
-    pub fn new(base_path: String, cfg: S3Config, fts_enabled: bool, max_active_dbs: usize) -> Self {
+    pub fn new(
+        base_path: String,
+        cfg: S3Config,
+        fts_default_enabled: bool,
+        max_active_dbs: usize,
+    ) -> Self {
         let cfg = Arc::new(cfg);
         let store =
             build_store(&cfg).unwrap_or_else(|e| panic!("failed building s3 object store: {e}"));
@@ -185,7 +199,7 @@ impl S3WalEngine {
         Self {
             base_path: Arc::new(base_path),
             cfg,
-            fts_enabled,
+            fts_default_enabled,
             max_active_dbs: max_active_dbs.max(1),
             conns: Arc::new(DashMap::new()),
             last_accessed: Arc::new(DashMap::new()),
@@ -202,6 +216,23 @@ impl S3WalEngine {
 }
 
 impl S3WalEngine {
+    pub(super) fn storage_info(&self) -> S3StorageInfo {
+        let prefix = self.cfg.prefix.trim_matches('/');
+        let uri = if prefix.is_empty() {
+            format!("s3://{}", self.cfg.bucket)
+        } else {
+            format!("s3://{}/{prefix}", self.cfg.bucket)
+        };
+        S3StorageInfo {
+            uri,
+            region: self.cfg.region.clone(),
+            topology: self.cfg.topology.clone(),
+            replication_mode: self.cfg.replication_mode.clone(),
+            remote_sync_interval_secs: self.cfg.remote_sync_enabled
+                .then_some(self.cfg.remote_sync_interval_secs),
+        }
+    }
+
     pub async fn get_conn(&self, db_path: &str, allow_create: bool) -> AppResult<Connection> {
         let (cache_key, file_path) = resolve_db_file(self.base_path.as_str(), db_path)?;
 
@@ -258,7 +289,8 @@ impl S3WalEngine {
             .connect()
             .map_err(|e| AppError::Internal(format!("connect db failed: {e}")))?;
 
-        init_schema_with_retry(&conn, self.fts_enabled).await?;
+        // A hydrated database already exists and keeps its own FTS setting.
+        init_schema_with_retry(&conn, !exists && self.fts_default_enabled).await?;
 
         // Ensure remote metadata is initialized before connection use.
         // In async replication mode, warm-sync errors should not fail request paths.
@@ -969,20 +1001,23 @@ impl S3WalEngine {
             .collect()
     }
 
-    pub async fn list_all_db_paths(&self) -> AppResult<Vec<String>> {
+    pub async fn list_all_db_locations(&self) -> AppResult<Vec<(String, bool)>> {
         let mut dbs: HashSet<String> = self.loaded_db_paths().into_iter().collect();
         for db in self.list_local_db_paths().await? {
             if !is_internal_db_path(&db) {
                 dbs.insert(db);
             }
         }
-        for db in self.list_known_remote_db_paths().await? {
-            if !is_internal_db_path(&db) {
-                dbs.insert(db);
-            }
-        }
-        let mut out: Vec<String> = dbs.into_iter().collect();
-        out.sort();
+        let remote: HashSet<String> = self.list_known_remote_db_paths().await?.into_iter().collect();
+        dbs.extend(remote.iter().cloned());
+        let mut out: Vec<_> = dbs
+            .into_iter()
+            .map(|db| {
+                let on_s3 = remote.contains(&db);
+                (db, on_s3)
+            })
+            .collect();
+        out.sort_unstable();
         Ok(out)
     }
 
@@ -1068,16 +1103,7 @@ impl S3WalEngine {
 
     pub async fn db_local_file_size_bytes(&self, db_path: &str) -> AppResult<Option<u64>> {
         let (_, file_path) = resolve_db_file(self.base_path.as_str(), db_path)?;
-        let exists = tokio::fs::try_exists(&file_path)
-            .await
-            .map_err(|e| AppError::Internal(format!("failed to check db path: {e}")))?;
-        if !exists {
-            return Ok(None);
-        }
-        let meta = tokio::fs::metadata(&file_path)
-            .await
-            .map_err(|e| AppError::Internal(format!("failed to read db metadata: {e}")))?;
-        Ok(Some(meta.len()))
+        crate::storage::db_path::local_file_size(&file_path).await
     }
 
     pub async fn flush_replication_queue(&self) -> AppResult<ReplicationFlushReport> {

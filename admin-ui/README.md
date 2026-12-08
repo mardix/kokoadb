@@ -1,4 +1,4 @@
-# Kokoa Admin UI
+# KDB Admin UI
 
 The Rust server serves the production build as an SPA at
 `${KOKOADB_BASE_PATH}/admin/` when `KOKOADB_ADMIN_UI_ENABLED=true`. Vite uses
@@ -6,7 +6,7 @@ relative asset URLs, so the build works under any configured base path.
 The browser prompt uses `kokoadb` as the username and `KOKOADB_ACCESS_KEY` as
 the password. `KOKOADB_AUTH_MODE=none` disables authentication for trusted local development.
 
-Standalone React admin for Kokoadb. It lives outside the Rust build and can be developed or deployed independently.
+Standalone React admin for KDB. It lives outside the Rust build and can be developed or deployed independently.
 
 ## Stack
 
@@ -39,11 +39,11 @@ npm run preview
 
 The UI is organized as a three-level database workspace:
 
-- The Kokoa home only shows `Home` and `Connections`; it does not open or query a database.
+- The KDB home only shows `Home` and `Connections`; it does not open or query a database.
 - Selecting a saved connection verifies it with Ping, then opens that host's cached database inventory.
 - Selecting a database opens its overview with quick stats and links to `Data`, `Identity`, `Files`, `Metrics`, `Search`, and `SQL`.
 - Database-scoped navigation also exposes raw `Query`, detailed `Stats`, and `Database Admin` tools.
-- Contextual back actions move from a database to its host inventory, then from the host back to Kokoa home.
+- Contextual back actions move from a database to its host inventory, then from the host back to KDB home.
 - Files uses a browse-first inventory with dedicated Add File, Update, and Query workspaces plus a focused file-detail modal.
 - Request controls are collapsible and keep the response visible below.
 - Response viewer supports table and raw JSON modes.
@@ -83,7 +83,7 @@ src/
 ## Features
 
 - Save server URL, base path, and access key in local storage.
-- Ping Kokoadb and open `/doc`.
+- Ping KDB and open `/doc`.
 - List DBs with size/local/S3 flags and select a DB before entering DB View.
 - List namespaces with live/archive count and size stats.
 - Run CRUD gateway operations from editable JSON presets.
@@ -94,7 +94,7 @@ src/
 
 ## Notes
 
-- This app calls Kokoadb directly from the browser, so Kokoadb must allow the UI origin:
+- This app calls KDB directly from the browser, so KDB must allow the UI origin:
 
 ```env
 KOKOADB_CORS_ALLOWED_ORIGINS=http://127.0.0.1:5174,http://localhost:5174

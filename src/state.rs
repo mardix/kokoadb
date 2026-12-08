@@ -25,6 +25,7 @@ use crate::storage::system_catalog::SystemCatalog;
 pub struct AppState {
     pub db_manager: Arc<MultiDbManager>,
     pub base_path: String,
+    pub sql_connection: Option<crate::sql_wire::SqlConnectionInfo>,
     pub admin_ui_enabled: bool,
     pub admin_ui_dir: String,
     pub docs_enabled: bool,
@@ -278,6 +279,7 @@ impl AppState {
         Self {
             db_manager: Arc::new(manager),
             base_path,
+            sql_connection: None,
             admin_ui_enabled,
             admin_ui_dir,
             docs_enabled,

@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
 # 1. Start with cargo-chef
-FROM lukemathwalker/cargo-chef:latest-rust-1.85-bookworm AS chef
+FROM lukemathwalker/cargo-chef:latest-rust-1.95-bookworm AS chef
 WORKDIR /app
 
 FROM chef AS planner
