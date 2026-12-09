@@ -3,7 +3,7 @@ import { createPortal } from 'react-dom';
 import { connectionScopedKey, useAdmin } from '../context/AdminContext.jsx';
 import { crudPreset } from '../lib/presets.js';
 import { bestRows, extractArray, flattenRow, formatCell, rowColumns } from '../lib/results.js';
-import { cleanPayload, formatBytes, formatNumber, formatTimestamp, pretty, tryParseJson } from '../lib/format.js';
+import { cleanPayload, formatBytes, formatDuration, formatNumber, formatTimestamp, parseOptionalInt, pretty, tryParseJson, userFormValue } from '../lib/format.js';
 import { formatStructuredDocument, parseStructuredDocument } from '../lib/structuredDocument.js';
 import { buildDbDirectoryTree, buildDbFolderView, dbLabel, inventoryFolderParts } from '../lib/inventoryFolders.js';
 import { Field } from './SettingsPanel.jsx';
@@ -21,6 +21,8 @@ import { WorkspaceActions, WorkspaceDialog, WorkspaceQuery } from './WorkspaceCo
 import { DbAdminPanel } from './DbAdminPanel.jsx';
 import { DbOverviewPanel } from './DbOverviewPanel.jsx';
 import { DbStatsPanel } from './DbStatsPanel.jsx';
+import { IdentityPanel } from './IdentityPanel.jsx';
+import { RecordIdButton } from './RecordIdButton.jsx';
 
 const SYSTEM_SETTINGS_NAMESPACE = '__system_settings';
 const DEFAULT_DOCUMENT_TABLE_PREFERENCES = {
@@ -1777,16 +1779,16 @@ function FileCatalogDetail({ file, onClose, onEdit, onSoftDelete, onPurge }) {
         </div>
         <div className="max-h-[70vh] overflow-y-auto p-5">
           <div className="grid gap-2 md:grid-cols-2">
-            <IdentitySummaryRow label="Id" value={file.id} />
-            <IdentitySummaryRow label="Bucket" value={file.bucket} />
-            <IdentitySummaryRow label="Backend" value={file.storage_backend} />
-            <IdentitySummaryRow label="Owner" value={[file.owner_type, file.owner_id].filter(Boolean).join(': ') || 'n/a'} />
-            <IdentitySummaryRow label="Content Type" value={file.content_type} />
-            <IdentitySummaryRow label="Size" value={file.size_bytes !== undefined ? `${formatNumber(file.size_bytes)} bytes` : 'n/a'} />
-            <IdentitySummaryRow label="Uploaded" value={file.uploaded_at} />
-            <IdentitySummaryRow label="Updated" value={file.updated_at} />
-            <IdentitySummaryRow label="Expires" value={file.expires_at} />
-            <IdentitySummaryRow label="SHA256" value={file.sha256} />
+            <FileSummaryRow label="Id" value={file.id} />
+            <FileSummaryRow label="Bucket" value={file.bucket} />
+            <FileSummaryRow label="Backend" value={file.storage_backend} />
+            <FileSummaryRow label="Owner" value={[file.owner_type, file.owner_id].filter(Boolean).join(': ') || 'n/a'} />
+            <FileSummaryRow label="Content Type" value={file.content_type} />
+            <FileSummaryRow label="Size" value={file.size_bytes !== undefined ? `${formatNumber(file.size_bytes)} bytes` : 'n/a'} />
+            <FileSummaryRow label="Uploaded" value={file.uploaded_at} />
+            <FileSummaryRow label="Updated" value={file.updated_at} />
+            <FileSummaryRow label="Expires" value={file.expires_at} />
+            <FileSummaryRow label="SHA256" value={file.sha256} />
           </div>
           <details className="mt-4 rounded-md border border-slate-200 bg-slate-50 p-3">
             <summary className="cursor-pointer text-xs font-semibold text-slate-700">Metadata JSON</summary>
@@ -1802,6 +1804,15 @@ function FileCatalogDetail({ file, onClose, onEdit, onSoftDelete, onPurge }) {
           <button type="button" onClick={onEdit} className="btn-primary">Edit Metadata</button>
         </div>
       </section>
+    </div>
+  );
+}
+
+function FileSummaryRow({ label, value }) {
+  return (
+    <div className="flex items-center justify-between gap-3 rounded-lg bg-slate-50 px-3 py-2">
+      <span className="font-semibold text-slate-600">{label}</span>
+      <span className="max-w-[180px] truncate text-right font-mono text-slate-900" title={String(value || '')}>{value || '-'}</span>
     </div>
   );
 }
@@ -1835,8 +1846,8 @@ function FileCatalogTable({ title = 'File Inventory', files, response, durationM
           <table className="file-catalog-table w-full min-w-[980px] border-separate border-spacing-0 text-sm">
             <thead>
               <tr>
-                {['#', 'File', 'Bucket', 'Owner', 'Backend', 'Size', 'Status', 'Uploaded', 'Actions'].map((key) => (
-                  <th key={key} scope="col" className="sticky top-0 border-b border-slate-300 bg-slate-100 px-3 py-2 text-left text-xs font-semibold uppercase tracking-wide text-slate-600">{key}</th>
+                {['#', 'ID', 'File', 'Bucket', 'Owner', 'Backend', 'Size', 'Status', 'Uploaded', 'Actions'].map((key) => (
+                  <th key={key} scope="col" className={`sticky top-0 border-b border-slate-300 bg-slate-100 px-3 py-2 text-left text-xs font-semibold uppercase tracking-wide text-slate-600 ${key === 'ID' ? 'record-id-column' : ''}`}>{key}</th>
                 ))}
               </tr>
             </thead>
@@ -1844,8 +1855,9 @@ function FileCatalogTable({ title = 'File Inventory', files, response, durationM
               {files.map((file, index) => (
                 <tr key={file.id || index} className="odd:bg-white even:bg-slate-50">
                   <td className="border-b border-slate-200 px-3 py-2 font-mono text-xs text-slate-500">{((page - 1) * perPage) + index + 1}</td>
+                  <td className="record-id-column border-b border-slate-200 px-3 py-2"><RecordIdButton id={file.id} kind="file" onOpen={() => onView(file)} /></td>
                   <td className="max-w-[320px] border-b border-slate-200 px-3 py-2">
-                    <div className="truncate text-sm font-semibold text-slate-900" title={file.filename || file.id}>{file.filename || file.id}</div>
+                    <div className="truncate text-sm font-semibold text-slate-900" title={file.filename}>{file.filename || 'Untitled File'}</div>
                     <div className="truncate font-mono text-[11px] text-slate-500" title={file.storage_path}>{file.storage_path}</div>
                   </td>
                   <td className="border-b border-slate-200 px-3 py-2 font-mono text-xs text-slate-700">{file.bucket}</td>
@@ -2288,7 +2300,7 @@ function DocumentsPanel({ rows, response, durationMs, sort, namespace, requestTe
               <tr>
                 <th className="document-table-head document-table-head-number">#</th>
                 <th className="document-table-head document-table-head-check"><input type="checkbox" checked={allSelected} onChange={(e) => toggleAll(e.target.checked)} aria-label="Select all rows on this page" /></th>
-                <th className="document-table-head document-table-head-id">
+                <th className="document-table-head document-table-head-id record-id-column">
                   <SortHeader label="_id" active={sortKey === '_id'} dir={sortDir} onClick={() => onSort('_id')} />
                 </th>
                 {scrollKeys.map((key) => <th key={key} className="document-table-head document-table-head-scroll"><SortHeader label={key} active={sortKey === key} dir={sortDir} onClick={() => onSort(key)} /></th>)}
@@ -2303,8 +2315,8 @@ function DocumentsPanel({ rows, response, durationMs, sort, namespace, requestTe
                   <tr key={`${documentId(row) || idx}-${idx}`} className={`document-table-row ${selectedIds.includes(id) ? 'document-table-row-selected' : ''}`}>
                     <td className="document-table-cell document-table-cell-number">{(page - 1) * pageSize + idx + 1}</td>
                     <td className="document-table-cell document-table-cell-check"><input type="checkbox" checked={selectedIds.includes(id)} disabled={!id} onChange={(e) => toggleOne(id, e.target.checked)} aria-label={`Select document ${id}`} /></td>
-                    <td className="document-table-cell document-table-cell-id">
-                      <DocumentIdValue value={id || flat._id} onView={() => onView(row)} />
+                    <td className="document-table-cell document-table-cell-id record-id-column">
+                      <RecordIdButton id={id || flat._id} kind="document" onOpen={() => onView(row)} />
                     </td>
                     {scrollKeys.map((key) => (
                       <td key={key} className="document-table-cell document-table-cell-value">
@@ -2338,26 +2350,6 @@ function DocumentsPanel({ rows, response, durationMs, sort, namespace, requestTe
         </div>
       </div>
     </section>
-  );
-}
-
-function DocumentIdValue({ value, onView }) {
-  const [copied, setCopied] = useState(false);
-  const text = formatCell(value);
-
-  async function copy() {
-    if (!text) return;
-    await navigator.clipboard.writeText(text);
-    setCopied(true);
-    window.setTimeout(() => setCopied(false), 1200);
-  }
-
-  return (
-    <div className="flex min-w-0 items-center gap-2">
-      <span onDoubleClick={copy} className="min-w-0 flex-1 cursor-copy truncate" title={`${text}\nDouble-click to copy`}>{truncateMiddle(text, 10, 8)}</span>
-      {copied ? <span className="shrink-0 font-sans text-[10px] font-semibold text-emerald-700">Copied</span> : null}
-      <button type="button" onClick={onView} className="shrink-0 rounded border border-slate-200 bg-white px-1.5 py-0.5 font-sans text-[10px] font-medium text-slate-500 hover:border-slate-300 hover:text-slate-800">View</button>
-    </div>
   );
 }
 
@@ -2682,873 +2674,6 @@ function NamespaceTable({ namespaces, selected, onSelect, compact = false, empty
       ) : <EmptyCards message={emptyMessage} />}
     </div>
   );
-}
-
-const IDENTITY_VIEWS = [
-  { id: 'all', label: 'All Identities', icon: '◎' },
-  { id: 'active', label: 'Active Users', icon: '●', status: 'active' },
-  { id: 'unverified', label: 'Unverified', icon: '○', emailVerified: false },
-  { id: 'suspended', label: 'Suspended', icon: '⊘', status: 'suspended' }
-];
-
-const identityStatuses = ['active', 'inactive', 'suspended', 'deleted', 'banned'];
-const identityProviders = ['', 'google', 'github', 'facebook', 'apple', 'microsoft', 'linkedin', 'x', 'discord', 'amazon', 'auth0', 'okta', 'custom'];
-const EMPTY_IDENTITY_QUERY = { search: '', status: '', emailVerified: '', email: '', username: '', sort: '', page: 1, perPage: 25 };
-const EMPTY_IDENTITY_LOOKUP = { user_id: '', email: '', username: '', provider: '', provider_user_id: '' };
-
-function emptyIdentityForm() {
-  return {
-    ...EMPTY_IDENTITY_LOOKUP,
-    phone: '',
-    first_name: '',
-    last_name: '',
-    profile_photo: '',
-    status: 'active',
-    status_reason: '',
-    requires_password_change: false,
-    dataText: '{}'
-  };
-}
-
-function IdentityPanel({ db, gateway, runStatusCall, showToast }) {
-  const [identityScope, setIdentityScope] = useState('all');
-  const [activePanel, setActivePanel] = useState(null);
-  const [draft, setDraft] = useState(EMPTY_IDENTITY_QUERY);
-  const [applied, setApplied] = useState(EMPTY_IDENTITY_QUERY);
-  const [lookup, setLookup] = useState(EMPTY_IDENTITY_LOOKUP);
-  const [listResult, setListResult] = useState(null);
-  const [selectedUserIds, setSelectedUserIds] = useState([]);
-  const [selectedUserDetails, setSelectedUserDetails] = useState(null);
-  const [detailTab, setDetailTab] = useState('overview');
-  const [bulkModal, setBulkModal] = useState(null);
-  const [modal, setModal] = useState(null);
-  const [statusForm, setStatusForm] = useState(null);
-  const [providerForm, setProviderForm] = useState(null);
-  const listRequestId = useRef(0);
-  const detailRequestId = useRef(0);
-  const queryButton = useRef(null);
-  const findButton = useRef(null);
-  const panelId = useId();
-  const currentView = IDENTITY_VIEWS.find((view) => view.id === identityScope);
-  const users = extractArray(listResult?.data, ['data.items', 'items']);
-  const totalUsers = listResult?.data?.data?.total_items;
-  const nextQuery = { ...draft, page: 1, perPage: applied.perPage };
-  const lookupRequest = {
-    db,
-    operation: 'user_get',
-    payload: cleanPayload(Object.fromEntries(Object.entries(lookup).map(([key, value]) => [key, userFormValue(value)])))
-  };
-
-  useEffect(() => {
-    if (db) void refreshUsers(EMPTY_IDENTITY_QUERY);
-    return () => {
-      listRequestId.current += 1;
-      detailRequestId.current += 1;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [db]);
-
-  async function refreshUsers(query = applied, scope = identityScope) {
-    const requestId = ++listRequestId.current;
-    await runStatusCall(async () => {
-      const started = performance.now();
-      const data = await gateway(buildIdentityListRequest(db, query));
-      if (requestId !== listRequestId.current) return;
-      setIdentityScope(scope);
-      setApplied(query);
-      setListResult({ data, durationMs: performance.now() - started });
-      setSelectedUserIds([]);
-    });
-  }
-
-  function viewFilters(view) {
-    return { status: view.status ?? '', emailVerified: view.emailVerified ?? '' };
-  }
-
-  function selectIdentityScope(scope) {
-    const view = IDENTITY_VIEWS.find((item) => item.id === scope);
-    const next = { ...applied, ...viewFilters(view), page: 1 };
-    setDraft(next);
-    setActivePanel(null);
-    void refreshUsers(next, scope);
-  }
-
-  function runQuery() {
-    const scope = (currentView.status && currentView.status !== nextQuery.status)
-      || (currentView.emailVerified === false && nextQuery.emailVerified !== false)
-      ? 'all' : identityScope;
-    return refreshUsers(nextQuery, scope);
-  }
-
-  function changePanel(panel) {
-    setActivePanel((current) => current === panel ? null : panel);
-  }
-
-  function closePanel() {
-    setActivePanel(null);
-    (activePanel === 'query' ? queryButton : findButton).current?.focus();
-  }
-
-  function updateStatus(patch) {
-    setStatusForm((prev) => ({ ...prev, ...patch }));
-  }
-
-  function updateProvider(patch) {
-    setProviderForm((prev) => ({ ...prev, ...patch }));
-  }
-
-  async function fetchUserDetails(userId, requestId, open = false) {
-    const data = await gateway({ db, operation: 'user_get_details', payload: { user_id: userId } });
-    if (requestId !== detailRequestId.current) return;
-    const details = data?.data;
-    const item = details?.item;
-    if (!item) return showToast('Identity not found', true);
-    setSelectedUserDetails(details);
-    setStatusForm({
-      user_id: item.id,
-      status: item.status || 'active',
-      status_reason: item.status_reason || '',
-      status_expires_in: '',
-      status_expires_at: item.status_expires_at || '',
-      status_next: item.status_next || '',
-      status_next_reason: item.status_next_reason || '',
-      changed_by: ''
-    });
-    if (open) {
-      setDetailTab('overview');
-      setProviderForm({ provider: 'github', provider_user_id: '', email: item.email || '', dataText: '{}' });
-    }
-  }
-
-  async function loadUserDetails(user) {
-    const requestId = ++detailRequestId.current;
-    await runStatusCall(() => fetchUserDetails(user.id, requestId, true));
-  }
-
-  async function findIdentity() {
-    const { user_id, email, username, provider, provider_user_id } = lookupRequest.payload;
-    if (Boolean(provider) !== Boolean(provider_user_id)) return showToast('Provider and provider user ID must be provided together', true);
-    if (!user_id && !email && !username && !provider) return showToast('Enter an identity ID, email, username, or provider identity', true);
-    const requestId = ++detailRequestId.current;
-    await runStatusCall(async () => {
-      const data = await gateway(lookupRequest);
-      if (requestId !== detailRequestId.current) return;
-      const item = data?.data?.item;
-      if (!item) return showToast('Identity not found', true);
-      await fetchUserDetails(item.id, requestId, true);
-    });
-  }
-
-  function closeDetails() {
-    detailRequestId.current += 1;
-    setSelectedUserDetails(null);
-  }
-
-  function openIdentityForm(user) {
-    const form = emptyIdentityForm();
-    if (user) {
-      Object.assign(form, {
-        user_id: user.id,
-        email: user.email ?? '',
-        username: user.username ?? '',
-        phone: user.phone ?? '',
-        first_name: user.first_name ?? '',
-        last_name: user.last_name ?? '',
-        profile_photo: user.profile_photo ?? '',
-        requires_password_change: !!user.requires_password_change,
-        dataText: pretty(user.data ?? {})
-      });
-    }
-    closeDetails();
-    setModal({ form, editing: !!user });
-  }
-
-  async function submitIdentity() {
-    const { editing, form } = modal;
-    if (!editing && Boolean(form.provider) !== Boolean(form.provider_user_id.trim())) {
-      return 'Provider and provider user ID must be provided together.';
-    }
-    const [data, error] = tryParseJson(form.dataText || '{}');
-    if (error) return `Invalid application data JSON: ${error.message}`;
-    if (!data || typeof data !== 'object' || Array.isArray(data)) return 'Application data must be a JSON object.';
-    try {
-      await gateway(buildIdentityProfileRequest(db, form, editing, data));
-    } catch (error) {
-      return error.message || 'Could not save the identity.';
-    }
-    setModal(null);
-    showToast(editing ? 'Identity updated' : 'Identity created');
-    await refreshUsers();
-  }
-
-  async function manageProvider(action, providerItem) {
-    const source = providerItem || providerForm;
-    const userId = selectedUserDetails?.item?.id;
-    if (!userId) return;
-    const payload = cleanPayload({
-      user_id: userId,
-      provider: source.provider,
-      provider_user_id: source.provider_user_id,
-      email: action === 'link' ? source.email : undefined,
-      data: action === 'link' ? parseJsonObjectOrEmpty(providerForm.dataText) : undefined
-    });
-    if (!payload.provider || !payload.provider_user_id) return showToast('Provider and provider user ID are required', true);
-    const operation = action === 'unlink' ? 'user_unlink_provider' : 'user_link_provider';
-    const requestId = detailRequestId.current;
-    const result = await runStatusCall(() => gateway({ db, operation, payload }));
-    if (!result) return;
-    if (requestId === detailRequestId.current) {
-      if (action === 'link') updateProvider({ provider_user_id: '', email: selectedUserDetails.item.email || '', dataText: '{}' });
-      await runStatusCall(() => fetchUserDetails(userId, requestId));
-    }
-    showToast(action === 'link' ? 'Provider linked' : 'Provider unlinked');
-    await refreshUsers();
-  }
-
-  async function updateSelectedStatus() {
-    const requestId = detailRequestId.current;
-    const result = await runStatusCall(() => gateway(buildIdentityStatusRequest(db, statusForm)));
-    if (!result) return;
-    if (requestId === detailRequestId.current) {
-      await runStatusCall(() => fetchUserDetails(statusForm.user_id, requestId));
-    }
-    showToast('Identity status updated');
-    await refreshUsers();
-  }
-
-  async function deleteSelectedIdentity(purge) {
-    const userId = selectedUserDetails?.item?.id;
-    if (!userId) return;
-    const label = purge ? 'Purge identity and all related metadata' : 'Soft delete identity';
-    if (!window.confirm(`${label}?`)) return;
-    const requestId = detailRequestId.current;
-    const result = await runStatusCall(() => gateway({ db, operation: 'user_delete', payload: { user_id: userId, purge } }));
-    if (!result) return;
-    if (requestId === detailRequestId.current) closeDetails();
-    await refreshUsers();
-  }
-
-  async function runBulkAction() {
-    const ids = [...selectedUserIds];
-    const { action, status, status_reason, purge } = bulkModal;
-    if (!ids.length) return 'Select at least one user.';
-    if (action === 'status' && !status.trim()) return 'Status is required.';
-    let completed = 0;
-    try {
-      for (const user_id of ids) {
-        const request = action === 'status'
-          ? { db, operation: 'user_update_status', payload: cleanPayload({ user_id, status, status_reason }) }
-          : { db, operation: 'user_delete', payload: cleanPayload({ user_id, status_reason, purge }) };
-        await gateway(request);
-        completed += 1;
-      }
-    } catch (error) {
-      if (completed) {
-        setSelectedUserIds(ids.slice(completed));
-        setBulkModal((current) => ({ ...current, partial: true }));
-        return `${completed} of ${ids.length} changes saved. ${error.message}`;
-      }
-      return error.message || 'Could not update the selected users.';
-    }
-    setBulkModal(null);
-    showToast(`${completed} ${completed === 1 ? 'identity' : 'identities'} updated`);
-    await refreshUsers();
-  }
-
-  return (
-    <>
-      <DataBrowserFrame
-        label="Identity"
-        showItemCount={false}
-        items={IDENTITY_VIEWS.map((view) => ({ ...view, count: view.id === identityScope ? totalUsers : undefined }))}
-        selected={identityScope}
-        onSelect={selectIdentityScope}
-        searchPlaceholder="Filter identity views..."
-      >
-        <section aria-label="Identity workspace" className={`data-browser-stack min-w-0 ${activePanel ? 'workspace-query-open' : ''}`}>
-          <div className="shrink-0">
-            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-panel-line bg-slate-50 px-4 py-2">
-              <h4 className="min-w-0 font-mono text-xs font-bold text-slate-900">{currentView.label}</h4>
-              <div className="flex flex-wrap gap-2">
-                <button ref={queryButton} type="button" onClick={() => changePanel('query')} aria-expanded={activePanel === 'query'} aria-controls={activePanel === 'query' ? panelId : undefined} className={activePanel === 'query' ? 'btn-primary' : 'btn-secondary'}>Query</button>
-                <button ref={findButton} type="button" onClick={() => changePanel('find')} aria-expanded={activePanel === 'find'} aria-controls={activePanel === 'find' ? panelId : undefined} className={activePanel === 'find' ? 'btn-primary' : 'btn-secondary'}>Find Identity</button>
-                <WorkspaceActions addLabel="Add Identity" refreshLabel="Refresh Identities" onAdd={() => openIdentityForm()} onRefresh={() => refreshUsers()} />
-              </div>
-            </div>
-            {activePanel === 'query' ? (
-              <WorkspaceQuery
-                id={panelId}
-                title="Identity Query"
-                request={buildIdentityListRequest(db, nextQuery)}
-                onClose={closePanel}
-                onRun={runQuery}
-                onReset={() => setDraft({ ...EMPTY_IDENTITY_QUERY, ...viewFilters(currentView) })}
-                showToast={showToast}
-              >
-                <IdentityQueryFields form={draft} onChange={(patch) => setDraft((current) => ({ ...current, ...patch }))} />
-              </WorkspaceQuery>
-            ) : null}
-            {activePanel === 'find' ? (
-              <WorkspaceQuery id={panelId} title="Exact Identity Lookup" runLabel="Find Identity" resetLabel="Reset" request={lookupRequest} onClose={closePanel} onRun={findIdentity} onReset={() => setLookup(EMPTY_IDENTITY_LOOKUP)} showToast={showToast}>
-                <IdentityLookupForm form={lookup} onChange={setLookup} />
-              </WorkspaceQuery>
-            ) : null}
-          </div>
-          <IdentityUsersTable
-            title="Identities"
-            users={users}
-            response={listResult?.data}
-            durationMs={listResult?.durationMs}
-            selectedIds={selectedUserIds}
-            onSelectedIds={setSelectedUserIds}
-            onPage={(page) => refreshUsers({ ...applied, page })}
-            onPageSize={(perPage) => refreshUsers({ ...applied, page: 1, perPage })}
-            onView={loadUserDetails}
-            onEdit={openIdentityForm}
-            onBulk={(action) => setBulkModal({ action, status: 'active', status_reason: '', purge: false })}
-          />
-        </section>
-      </DataBrowserFrame>
-
-      {modal ? (
-        <WorkspaceDialog
-          icon="identity"
-          title={modal.editing ? 'Edit Identity' : 'Add Identity'}
-          subtitle={modal.editing ? <code className="min-w-0 break-all">{modal.form.email || modal.form.username || modal.form.user_id}</code> : 'Store an identity profile and optionally link its first provider.'}
-          submitLabel={modal.editing ? 'Save Changes' : 'Add Identity'}
-          busyLabel={modal.editing ? 'Saving...' : 'Adding...'}
-          onClose={() => setModal(null)}
-          onSubmit={submitIdentity}
-        >
-          <IdentityUserForm form={modal.form} onChange={(patch) => setModal((current) => ({ ...current, form: { ...current.form, ...patch } }))} editing={modal.editing} />
-        </WorkspaceDialog>
-      ) : null}
-
-      {selectedUserDetails ? (
-        <IdentityUserDetailPanel
-          details={selectedUserDetails}
-          tab={detailTab}
-          onTab={setDetailTab}
-          onClose={closeDetails}
-          onEdit={() => openIdentityForm(selectedUserDetails.item)}
-          providerForm={providerForm}
-          onProviderChange={updateProvider}
-          onLinkProvider={() => manageProvider('link')}
-          onUnlinkProvider={(provider) => manageProvider('unlink', provider)}
-          statusForm={statusForm}
-          onStatusChange={updateStatus}
-          onSaveStatus={updateSelectedStatus}
-          onDelete={() => deleteSelectedIdentity(false)}
-          onPurge={() => deleteSelectedIdentity(true)}
-        />
-      ) : null}
-
-      {bulkModal ? (
-        <IdentityBulkModal
-          modal={bulkModal}
-          selectedCount={selectedUserIds.length}
-          onChange={(patch) => setBulkModal((prev) => ({ ...prev, ...patch }))}
-          onClose={() => {
-            setBulkModal(null);
-            if (bulkModal.partial) void refreshUsers();
-          }}
-          onSubmit={runBulkAction}
-        />
-      ) : null}
-    </>
-  );
-}
-
-function IdentityLookupForm({ form, onChange }) {
-  return (
-    <div className="sqlite-query-builder space-y-2">
-      <p className="text-xs text-muted">Use one exact selector, or a provider and its user ID. For a name or phone number, use Query.</p>
-      <div className="workspace-query-fields">
-        <Field label="Identity ID" value={form.user_id} onChange={(user_id) => onChange({ ...EMPTY_IDENTITY_LOOKUP, user_id })} placeholder="Dashless UUID" />
-        <Field label="Email" value={form.email} onChange={(email) => onChange({ ...EMPTY_IDENTITY_LOOKUP, email })} placeholder="user@example.com" />
-        <Field label="Username" value={form.username} onChange={(username) => onChange({ ...EMPTY_IDENTITY_LOOKUP, username })} placeholder="username" />
-        <IdentityProviderSelect value={form.provider} onChange={(provider) => onChange({ ...EMPTY_IDENTITY_LOOKUP, provider, provider_user_id: form.provider_user_id })} allowEmpty emptyLabel="Select Provider" />
-        <Field label="Provider User ID" value={form.provider_user_id} onChange={(provider_user_id) => onChange({ ...EMPTY_IDENTITY_LOOKUP, provider: form.provider, provider_user_id })} placeholder="External ID" />
-      </div>
-    </div>
-  );
-}
-
-function IdentityQueryFields({ form, onChange }) {
-  return (
-    <div className="sqlite-query-builder">
-      <div className="workspace-query-fields">
-        <Field label="Search" value={form.search} onChange={(search) => onChange({ search })} placeholder="ID, email, name, username, or phone" />
-        <label className="block">
-          <span className="field-label">Status</span>
-          <select value={form.status} onChange={(event) => onChange({ status: event.target.value })} className="field-input">
-            <option value="">All Statuses</option>
-            {identityStatuses.map((status) => <option key={status} value={status}>{formatIdentityLabel(status)}</option>)}
-          </select>
-        </label>
-        <label className="block">
-          <span className="field-label">Email Verification</span>
-          <select value={String(form.emailVerified)} onChange={(event) => onChange({ emailVerified: event.target.value === '' ? '' : event.target.value === 'true' })} className="field-input">
-            <option value="">Any</option>
-            <option value="true">Verified</option>
-            <option value="false">Unverified</option>
-          </select>
-        </label>
-        <Field label="Sort" value={form.sort} onChange={(sort) => onChange({ sort })} placeholder="created_at desc" />
-        <Field label="Exact Email" value={form.email} onChange={(email) => onChange({ email })} placeholder="user@example.com" />
-        <Field label="Exact Username" value={form.username} onChange={(username) => onChange({ username })} placeholder="username" />
-      </div>
-    </div>
-  );
-}
-
-function IdentityUsersTable({ title, users, response, durationMs, selectedIds, onSelectedIds, onPage, onPageSize, onView, onEdit, onBulk }) {
-  const pagination = response?.data?.pagination || {};
-  const allSelected = users.length > 0 && users.every((user) => selectedIds.includes(user.id));
-
-  function toggleAll(checked) {
-    onSelectedIds(checked ? users.map((user) => user.id).filter(Boolean) : []);
-  }
-
-  function toggleOne(id, checked) {
-    onSelectedIds(checked ? [...new Set([...selectedIds, id])] : selectedIds.filter((item) => item !== id));
-  }
-
-  return (
-    <section className="panel data-browser-table-panel">
-      <div className="panel-header-row">
-        <div>
-          <h3 className="text-sm font-semibold text-slate-950">{title}</h3>
-          <p className="text-xs text-slate-500">
-            {formatNumber(response?.data?.total_items || 0)} total user{response?.data?.total_items === 1 ? '' : 's'}
-            {durationMs !== null && durationMs !== undefined ? <span className="ml-2 font-mono text-primary">Completed in {formatDuration(durationMs)}</span> : null}
-          </p>
-        </div>
-        <div className="flex flex-wrap gap-2">
-          <select aria-label="Bulk Actions" value="" onChange={(event) => event.target.value && onBulk(event.target.value)} disabled={!selectedIds.length} className="field-input h-9 w-48 py-1 text-xs">
-            <option value="">Bulk Actions</option>
-            <option value="status">Update Status</option>
-            <option value="delete">Delete Selected</option>
-          </select>
-        </div>
-      </div>
-      <div className="data-browser-table-scroll p-4">
-        {users.length ? (
-          <table className="data-grid min-w-[1240px]">
-            <thead>
-              <tr>
-                <th className="data-grid-head w-10"><input type="checkbox" aria-label="Select all users on this page" checked={allSelected} onChange={(event) => toggleAll(event.target.checked)} /></th>
-                <th className="data-grid-head">#</th>
-                <th className="data-grid-head">Id</th>
-                <th className="data-grid-head">Email</th>
-                <th className="data-grid-head">Name</th>
-                <th className="data-grid-head">Username</th>
-                <th className="data-grid-head">Phone</th>
-                <th className="data-grid-head">Login Methods</th>
-                <th className="data-grid-head">Status</th>
-                <th className="data-grid-head">Password Change</th>
-                <th className="data-grid-head">Last Login</th>
-                <th className="data-grid-head">Created</th>
-                <th className="data-grid-head sticky right-0 z-30 text-right">Actions</th>
-              </tr>
-            </thead>
-            <tbody>
-              {users.map((user, index) => (
-                <tr key={user.id || index} className="odd:bg-white even:bg-slate-50">
-                  <td className="data-grid-cell"><input type="checkbox" aria-label={`Select ${identityDisplayName(user)}`} checked={selectedIds.includes(user.id)} onChange={(event) => toggleOne(user.id, event.target.checked)} /></td>
-                  <td className="data-grid-cell">{Number(response?.data?.offset || 0) + index + 1}</td>
-                  <td className="data-grid-cell font-mono" title={user.id}>{truncateMiddle(user.id, 10, 8)}</td>
-                  <td className="data-grid-cell">{user.email || '-'}</td>
-                  <td className="data-grid-cell">{[user.first_name, user.last_name].filter(Boolean).join(' ') || '-'}</td>
-                  <td className="data-grid-cell">{user.username || '-'}</td>
-                  <td className="data-grid-cell">{user.phone || '-'}</td>
-                  <td className="data-grid-cell"><LoginMethods methods={user.login_methods || []} /></td>
-                  <td className="data-grid-cell"><IdentityStatusPill status={user.status} /></td>
-                  <td className="data-grid-cell">
-                    {user.requires_password_change
-                      ? <span className="inline-flex rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-700">Required</span>
-                      : <span className="text-xs text-slate-400">No</span>}
-                  </td>
-                  <td className="data-grid-cell">{user.last_login_at || '-'}</td>
-                  <td className="data-grid-cell">{user.created_at || '-'}</td>
-                  <td className="sticky right-0 z-10 w-px border-b border-l border-slate-200 bg-inherit px-3 py-2">
-                    <div className="flex justify-end gap-2">
-                      <button type="button" onClick={() => onView(user)} className="btn-label-secondary">View</button>
-                      <button type="button" onClick={() => onEdit(user)} className="btn-label">Edit</button>
-                    </div>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        ) : <EmptyCards message="No users match this query." />}
-      </div>
-      <PaginationBar
-        page={pagination.page || 1}
-        perPage={pagination.per_page || response?.data?.limit || 25}
-        totalPages={pagination.total_pages || 0}
-        count={response?.data?.count || 0}
-        totalItems={response?.data?.total_items || 0}
-        onPage={onPage}
-        onPageSize={onPageSize}
-      />
-    </section>
-  );
-}
-
-function IdentityBulkModal({ modal, selectedCount, onChange, onClose, onSubmit }) {
-  const isStatus = modal.action === 'status';
-  return (
-    <WorkspaceDialog
-      icon="identity"
-      title={isStatus ? 'Update Selected Status' : 'Delete Selected Users'}
-      subtitle={`${selectedCount} selected ${selectedCount === 1 ? 'user' : 'users'}`}
-      submitLabel={isStatus ? 'Update Status' : modal.purge ? 'Purge Users' : 'Soft Delete Users'}
-      busyLabel={isStatus ? 'Updating...' : 'Deleting...'}
-      onClose={onClose}
-      onSubmit={() => {
-        if (!isStatus && !window.confirm(`${modal.purge ? 'Permanently purge' : 'Soft delete'} ${selectedCount} selected ${selectedCount === 1 ? 'user' : 'users'}?`)) return;
-        return onSubmit();
-      }}
-      canSubmit={selectedCount > 0}
-    >
-      {isStatus ? <IdentityStatusSelect value={modal.status} onChange={(status) => onChange({ status })} label="New Status" /> : null}
-      <Field label="Reason" value={modal.status_reason} onChange={(status_reason) => onChange({ status_reason })} placeholder="Optional" />
-      {!isStatus ? (
-        <label className="flex items-center gap-2 rounded-md border border-rose-200 bg-rose-50 px-3 py-2 text-sm font-semibold text-rose-700">
-          <input type="checkbox" checked={modal.purge} onChange={(event) => onChange({ purge: event.target.checked })} />
-          Purge: permanently delete identity records
-        </label>
-      ) : null}
-    </WorkspaceDialog>
-  );
-}
-
-function IdentityUserDetailPanel({ details, tab, onTab, onClose, onEdit, providerForm, onProviderChange, onLinkProvider, onUnlinkProvider, statusForm, onStatusChange, onSaveStatus, onDelete, onPurge }) {
-  const user = details.item || {};
-  const providers = details.providers || [];
-  const events = details.events || [];
-  return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 p-4">
-      <section role="dialog" aria-modal="true" aria-label="Identity Details" className="flex max-h-[92vh] w-full max-w-5xl flex-col overflow-hidden rounded-md border border-slate-300 bg-white">
-        <div className="border-b border-slate-200 px-5 py-4">
-          <div className="flex items-start justify-between gap-3">
-            <div className="min-w-0">
-              <div className="flex flex-wrap items-center gap-2">
-                <h3 className="truncate text-lg font-semibold text-slate-950">{identityDisplayName(user)}</h3>
-                <IdentityStatusPill status={user.status} />
-              </div>
-              <p className="mt-1 truncate text-sm text-slate-500">{user.email || user.username || 'No email or username'}</p>
-              <p className="mt-1 truncate font-mono text-[11px] text-slate-400" title={user.id}>{user.id}</p>
-            </div>
-            <button type="button" onClick={onClose} className="modal-close" aria-label="Close Identity Details" title="Close"><span aria-hidden="true">&times;</span></button>
-          </div>
-          <div className="mt-4 flex flex-wrap gap-2">
-            {['overview', 'providers', 'lifecycle'].map((item) => (
-              <button key={item} type="button" onClick={() => onTab(item)} className={`btn-tab ${tab === item ? 'btn-tab-active' : 'btn-tab-idle'}`}>{formatIdentityLabel(item)}</button>
-            ))}
-          </div>
-        </div>
-
-        <div className="min-h-0 flex-1 overflow-auto">
-          {tab === 'overview' ? (
-            <div className="space-y-5 p-5">
-              <div className="flex justify-end"><button type="button" onClick={onEdit} className="btn-primary">Edit Identity</button></div>
-              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-                <IdentitySummaryRow label="Email" value={user.email} />
-                <IdentitySummaryRow label="Username" value={user.username} />
-                <IdentitySummaryRow label="Phone" value={user.phone} />
-                <IdentitySummaryRow label="First Name" value={user.first_name} />
-                <IdentitySummaryRow label="Last Name" value={user.last_name} />
-                <IdentitySummaryRow label="Email Verified" value={user.email_verified ? 'Yes' : 'No'} />
-                <IdentitySummaryRow label="Password Change" value={user.requires_password_change ? 'Required' : 'Not Required'} />
-                <IdentitySummaryRow label="Last Login" value={user.last_login_at} />
-                <IdentitySummaryRow label="Created" value={user.created_at} />
-                <IdentitySummaryRow label="Updated" value={user.updated_at} />
-              </div>
-              <div><div className="field-label">Login Methods</div><LoginMethods methods={user.login_methods || []} /></div>
-              {user.profile_photo ? <div><div className="field-label">Profile Photo</div><div className="mt-1 break-all rounded-md border border-slate-200 bg-slate-50 p-3 text-xs text-slate-700">{user.profile_photo}</div></div> : null}
-              <div><div className="field-label">Application Data</div><pre className="mt-1 max-h-64 overflow-auto rounded-md bg-slate-950 p-3 text-xs text-slate-100">{pretty(user.data || {})}</pre></div>
-            </div>
-          ) : null}
-
-          {tab === 'providers' ? (
-            <div className="grid gap-5 p-5 lg:grid-cols-[minmax(0,1fr)_minmax(300px,0.8fr)]">
-              <div>
-                <div className="mb-3"><h4 className="text-sm font-semibold text-slate-950">Linked Providers</h4><p className="mt-1 text-xs text-slate-500">External identities attached to this user.</p></div>
-                <div className="space-y-2">
-                  {providers.length ? providers.map((provider) => (
-                    <div key={provider.id || `${provider.provider}:${provider.provider_user_id}`} className="rounded-md border border-slate-200 bg-slate-50 p-3">
-                      <div className="flex items-start justify-between gap-3">
-                        <div className="min-w-0">
-                          <div className="font-semibold text-slate-950">{formatIdentityLabel(provider.provider)}</div>
-                          <div className="mt-1 truncate font-mono text-xs text-slate-600" title={provider.provider_user_id}>{provider.provider_user_id}</div>
-                          <div className="mt-1 truncate text-xs text-slate-500">{provider.email || 'No provider email'}</div>
-                        </div>
-                        <button type="button" onClick={() => onUnlinkProvider(provider)} className="btn-danger">Unlink</button>
-                      </div>
-                    </div>
-                  )) : <EmptyCards message="No linked providers." />}
-                </div>
-              </div>
-              <div className="rounded-md border border-slate-200 bg-white p-4">
-                <h4 className="text-sm font-semibold text-slate-950">Link Provider</h4>
-                <p className="mt-1 text-xs text-slate-500">Attach an OAuth or external identity directly to this user.</p>
-                <div className="mt-4 space-y-3">
-                  <IdentityProviderSelect value={providerForm.provider} onChange={(provider) => onProviderChange({ provider })} label="Provider" />
-                  <Field label="Provider User Id" value={providerForm.provider_user_id} onChange={(provider_user_id) => onProviderChange({ provider_user_id })} placeholder="External stable id" />
-                  <Field label="Provider Email" value={providerForm.email} onChange={(email) => onProviderChange({ email })} placeholder="provider@example.com" />
-                  <div><div className="field-label">Provider Data JSON</div><JsonEditor value={providerForm.dataText} onChange={(dataText) => onProviderChange({ dataText })} minHeight="120px" /></div>
-                  <button type="button" onClick={onLinkProvider} className="btn-primary w-full">Link Provider</button>
-                </div>
-              </div>
-            </div>
-          ) : null}
-
-          {tab === 'lifecycle' ? (
-            <div className="grid gap-5 p-5 lg:grid-cols-[minmax(0,1fr)_minmax(300px,0.85fr)]">
-              <div className="space-y-4">
-                <div><h4 className="text-sm font-semibold text-slate-950">Status Lifecycle</h4><p className="mt-1 text-xs text-slate-500">Change status now or schedule a transition back to another status.</p></div>
-                <div className="grid gap-3 sm:grid-cols-2">
-                  <IdentityStatusSelect value={statusForm.status} onChange={(status) => onStatusChange({ status })} label="Status" />
-                  <Field label="Reason" value={statusForm.status_reason} onChange={(status_reason) => onStatusChange({ status_reason })} placeholder="Optional reason" />
-                  <Field label="Expires In Seconds" value={statusForm.status_expires_in} onChange={(status_expires_in) => onStatusChange({ status_expires_in, status_expires_at: '' })} placeholder="172800" />
-                  <Field label="Expires At" value={statusForm.status_expires_at} onChange={(status_expires_at) => onStatusChange({ status_expires_at, status_expires_in: '' })} placeholder="2026-07-20T00:00:00Z" />
-                  <IdentityStatusSelect value={statusForm.status_next} onChange={(status_next) => onStatusChange({ status_next })} label="Next Status" allowEmpty />
-                  <Field label="Next Status Reason" value={statusForm.status_next_reason} onChange={(status_next_reason) => onStatusChange({ status_next_reason })} placeholder="Temporary status expired" />
-                  <Field label="Changed By" value={statusForm.changed_by} onChange={(changed_by) => onStatusChange({ changed_by })} placeholder="admin:42" />
-                </div>
-                <div className="flex flex-wrap gap-2">
-                  <button type="button" onClick={onSaveStatus} className="btn-primary">Save Status</button>
-                  <button type="button" onClick={onDelete} className="btn-danger">Soft Delete</button>
-                  <button type="button" onClick={onPurge} className="btn-danger">Purge Identity</button>
-                </div>
-                <p className="text-xs text-slate-500">Soft delete preserves the identity and reserves its email/provider mappings. Purge permanently removes related identity records.</p>
-              </div>
-              <div>
-                <div className="mb-3"><h4 className="text-sm font-semibold text-slate-950">Lifecycle Events</h4><p className="mt-1 text-xs text-slate-500">Recent status and identity events.</p></div>
-                <div className="max-h-[420px] space-y-2 overflow-auto">
-                  {events.length ? events.map((event) => (
-                    <div key={event.id} className="rounded-md border border-slate-200 bg-white p-3">
-                      <div className="flex items-center justify-between gap-2"><span className="font-mono text-xs font-semibold text-slate-950">{event.event}</span><span className="text-[11px] text-slate-500">{event.created_at}</span></div>
-                      <pre className="mt-2 overflow-auto rounded-lg bg-slate-950 p-2 text-[11px] text-slate-100">{pretty(event.data || {})}</pre>
-                    </div>
-                  )) : <EmptyCards message="No identity events." />}
-                </div>
-              </div>
-            </div>
-          ) : null}
-        </div>
-      </section>
-    </div>
-  );
-}
-
-function IdentityProviderSelect({ value, onChange, label = 'Provider', allowEmpty = false, emptyLabel = 'Any Provider' }) {
-  return (
-    <label className="block">
-      <span className="field-label">{label}</span>
-      <select value={value || ''} onChange={(event) => onChange(event.target.value)} className="field-input">
-        <option value="">{allowEmpty ? emptyLabel : 'Select Provider'}</option>
-        {identityProviders.filter(Boolean).map((provider) => <option key={provider} value={provider}>{formatIdentityLabel(provider)}</option>)}
-      </select>
-    </label>
-  );
-}
-
-function IdentityStatusSelect({ value, onChange, label = 'Status', allowEmpty = false }) {
-  return (
-    <label className="block">
-      <span className="field-label">{label}</span>
-      <select value={value || ''} onChange={(event) => onChange(event.target.value)} className="field-input">
-        {allowEmpty ? <option value="">No Scheduled Status</option> : null}
-        {identityStatuses.map((status) => <option key={status} value={status}>{formatIdentityLabel(status)}</option>)}
-      </select>
-    </label>
-  );
-}
-
-function identityDisplayName(user) {
-  const fullName = [user.first_name, user.last_name].filter(Boolean).join(' ').trim();
-  return fullName || user.username || user.email || user.id || 'Identity';
-}
-
-function formatIdentityLabel(value) {
-  return String(value || '')
-    .replace(/[_-]+/g, ' ')
-    .replace(/\b\w/g, (character) => character.toUpperCase());
-}
-
-function IdentityStatusPill({ status }) {
-  const value = String(status || 'unknown');
-  const tone = value === 'active' ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : value === 'deleted' || value === 'banned' ? 'bg-rose-50 text-rose-700 border-rose-200' : 'bg-amber-50 text-amber-700 border-amber-200';
-  return <span className={`inline-flex rounded-full border px-2 py-0.5 text-[11px] font-semibold ${tone}`}>{value}</span>;
-}
-
-function LoginMethods({ methods }) {
-  const items = Array.isArray(methods) ? methods : [];
-  if (!items.length) return <span className="text-xs text-slate-400">none</span>;
-  return (
-    <div className="flex flex-wrap gap-1">
-      {items.map((method) => (
-        <span key={method} className="rounded-full border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-semibold text-slate-700">{method}</span>
-      ))}
-    </div>
-  );
-}
-
-function PaginationBar({ page, perPage, totalPages, count, totalItems, onPage, onPageSize }) {
-  const currentPage = Number(page || 1);
-  const pages = Number(totalPages || 0);
-  const canPrev = currentPage > 1;
-  const canNext = pages ? currentPage < pages : count >= perPage;
-  return (
-    <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 px-4 py-3 text-xs text-slate-600">
-      <div>
-        Showing page <span className="font-mono font-semibold text-slate-900">{currentPage}</span>
-        {pages ? <> of <span className="font-mono font-semibold text-slate-900">{pages}</span></> : null}
-        <span className="ml-2">Total {formatNumber(totalItems || 0)}</span>
-      </div>
-      <div className="flex flex-wrap items-center gap-2">
-        <select value={perPage || 25} onChange={(event) => onPageSize(Number(event.target.value))} className="rounded-md border border-slate-300 bg-white px-2 py-1.5 font-semibold text-slate-700">
-          {[10, 25, 50, 100, 200].map((value) => <option key={value} value={value}>{value} / page</option>)}
-        </select>
-        <button onClick={() => canPrev ? onPage(currentPage - 1) : null} disabled={!canPrev} className="rounded-md border border-slate-300 bg-white px-3 py-1.5 font-semibold text-slate-700 disabled:cursor-not-allowed disabled:opacity-50">Prev</button>
-        <button onClick={() => canNext ? onPage(currentPage + 1) : null} disabled={!canNext} className="rounded-md border border-slate-300 bg-white px-3 py-1.5 font-semibold text-slate-700 disabled:cursor-not-allowed disabled:opacity-50">Next</button>
-      </div>
-    </div>
-  );
-}
-
-function IdentityUserForm({ form, onChange, editing }) {
-  const dataId = useId();
-
-  return (
-    <>
-      {editing ? <div className="sqlite-row-keys"><span className="field-label mb-0">Identity ID</span><code className="min-w-0 break-all text-xs font-semibold">{form.user_id}</code></div> : null}
-      <section className="space-y-2.5">
-        <h4 className="field-label">Identity Profile</h4>
-        <div className="sqlite-row-fields">
-          <Field label="Email" value={form.email} onChange={(email) => onChange({ email })} placeholder="user@example.com" />
-          <Field label="Username" value={form.username} onChange={(username) => onChange({ username })} placeholder="username" />
-          <Field label="First Name" value={form.first_name} onChange={(first_name) => onChange({ first_name })} placeholder="Ada" />
-          <Field label="Last Name" value={form.last_name} onChange={(last_name) => onChange({ last_name })} placeholder="Lovelace" />
-          <Field label="Phone" value={form.phone} onChange={(phone) => onChange({ phone })} placeholder="+15551234567" />
-          {!editing ? <Field label="Identity ID (Optional)" value={form.user_id} onChange={(user_id) => onChange({ user_id })} placeholder="Generated when omitted" /> : null}
-          <Field label="Profile Photo" value={form.profile_photo} onChange={(profile_photo) => onChange({ profile_photo })} placeholder="URL or file ID" className="sm:col-span-2" />
-        </div>
-        <label className="sqlite-row-keys">
-          <input type="checkbox" checked={!!form.requires_password_change} onChange={(event) => onChange({ requires_password_change: event.target.checked })} className="mt-0.5" />
-          <span>
-            <span className="block text-sm font-semibold text-slate-900">Require Password Change</span>
-            <span className="block text-xs text-muted">Signals that the application should prompt for a new password at the next password login.</span>
-          </span>
-        </label>
-      </section>
-
-      {!editing ? (
-        <>
-          <section className="space-y-2.5 border-t border-panel-line pt-3">
-            <h4 className="field-label">Initial Status</h4>
-            <div className="sqlite-row-fields">
-              <IdentityStatusSelect value={form.status} onChange={(status) => onChange({ status })} />
-              <Field label="Status Reason" value={form.status_reason} onChange={(status_reason) => onChange({ status_reason })} placeholder="Optional" />
-            </div>
-          </section>
-          <section className="space-y-2.5 border-t border-panel-line pt-3">
-            <h4 className="field-label">External Provider (Optional)</h4>
-            <div className="sqlite-row-fields">
-              <IdentityProviderSelect value={form.provider} onChange={(provider) => onChange({ provider })} allowEmpty emptyLabel="No Provider" />
-              <Field label="Provider User ID" value={form.provider_user_id} onChange={(provider_user_id) => onChange({ provider_user_id })} placeholder="External ID" />
-            </div>
-          </section>
-        </>
-      ) : null}
-
-      <section className="space-y-2.5 border-t border-panel-line pt-3">
-        <label htmlFor={dataId} className="field-label">Application Data JSON</label>
-        <JsonEditor id={dataId} value={form.dataText} onChange={(dataText) => onChange({ dataText })} minHeight="100px" className="sqlite-query-textarea" />
-      </section>
-    </>
-  );
-}
-
-function IdentitySummaryRow({ label, value }) {
-  return (
-    <div className="flex items-center justify-between gap-3 rounded-lg bg-slate-50 px-3 py-2">
-      <span className="font-semibold text-slate-500">{label}</span>
-      <span className="max-w-[180px] truncate text-right font-mono text-slate-900" title={String(value || '')}>{value || '-'}</span>
-    </div>
-  );
-}
-
-function buildIdentityProfileRequest(db, form, editing, data) {
-  return {
-    db,
-    operation: editing ? 'user_update' : 'user_create',
-    payload: cleanPayload({
-      user_id: userFormValue(form.user_id),
-      email: userFormValue(form.email),
-      username: userFormValue(form.username),
-      phone: userFormValue(form.phone),
-      first_name: userFormValue(form.first_name),
-      last_name: userFormValue(form.last_name),
-      profile_photo: userFormValue(form.profile_photo),
-      requires_password_change: !!form.requires_password_change,
-      data,
-      ...(!editing ? {
-        status: userFormValue(form.status),
-        status_reason: userFormValue(form.status_reason),
-        provider: userFormValue(form.provider),
-        provider_user_id: userFormValue(form.provider_user_id)
-      } : {})
-    })
-  };
-}
-
-function buildIdentityStatusRequest(db, form) {
-  return {
-    db,
-    operation: 'user_update_status',
-    payload: cleanPayload({
-      user_id: userFormValue(form.user_id),
-      status: userFormValue(form.status),
-      status_reason: userFormValue(form.status_reason),
-      status_expires_in: parseOptionalInt(form.status_expires_in),
-      status_expires_at: userFormValue(form.status_expires_at),
-      status_next: userFormValue(form.status_next),
-      status_next_reason: userFormValue(form.status_next_reason),
-      changed_by: userFormValue(form.changed_by)
-    })
-  };
-}
-
-function buildIdentityListRequest(db, userQuery) {
-  return {
-    db,
-    operation: 'user_query',
-    payload: cleanPayload({
-      search: userFormValue(userQuery.search),
-      status: userFormValue(userQuery.status),
-      email_verified: userQuery.emailVerified === false ? false : userQuery.emailVerified === true ? true : undefined,
-      email: userFormValue(userQuery.email),
-      username: userFormValue(userQuery.username),
-      sort: userFormValue(userQuery.sort),
-      page: parseOptionalInt(userQuery.page) || 1,
-      per_page: parseOptionalInt(userQuery.perPage) || 25
-    })
-  };
-}
-
-function parseJsonObjectOrEmpty(text) {
-  const [value, error] = tryParseJson(text || '{}');
-  if (error || !value || typeof value !== 'object' || Array.isArray(value)) return {};
-  return value;
-}
-
-function userFormValue(value) {
-  const text = String(value || '').trim();
-  return text || undefined;
 }
 
 function SQLiteDbPanel({ db, gateway, runStatusCall, showToast }) {
@@ -4466,12 +3591,6 @@ function isDangerousSql(statement) {
     || /\bdelete\s+from\b(?![\s\S]*\bwhere\b)/.test(sql);
 }
 
-function truncateMiddle(value, head = 8, tail = 6) {
-  const text = String(value ?? '');
-  if (text.length <= head + tail + 3) return text;
-  return `${text.slice(0, head)}...${text.slice(-tail)}`;
-}
-
 function stripRowid(row) {
   const out = { ...(row || {}) };
   delete out.__rowid;
@@ -4486,13 +3605,6 @@ function truthy(value) {
 
 function isLoadedDb(db) {
   return db?.loaded === true || db?.is_loaded === true || db?.active === true;
-}
-
-function formatDuration(ms) {
-  const value = Number(ms);
-  if (!Number.isFinite(value)) return 'n/a';
-  if (value < 1000) return `${Math.max(0, value).toFixed(value < 10 ? 1 : 0)}ms`;
-  return `${(value / 1000).toFixed(value < 10000 ? 2 : 1)}s`;
 }
 
 function compileFilterRules(rules) {
@@ -4536,13 +3648,6 @@ function parseFilterRuleValue(raw, op) {
     return String(value).split(',').map((item) => item.trim()).filter(Boolean);
   }
   return resolved;
-}
-
-function parseOptionalInt(value) {
-  const raw = String(value || '').trim();
-  if (!raw) return undefined;
-  const num = Number(raw);
-  return Number.isFinite(num) ? Math.trunc(num) : undefined;
 }
 
 function splitCsv(value) {

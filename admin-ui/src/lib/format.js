@@ -79,3 +79,28 @@ export function formatTimestamp(value) {
 export function cleanPayload(value) {
   return Object.fromEntries(Object.entries(value).filter(([, val]) => val !== undefined && val !== ''));
 }
+
+export function truncateMiddle(value, head = 8, tail = 6) {
+  const text = String(value ?? '');
+  if (text.length <= head + tail + 3) return text;
+  return `${text.slice(0, head)}...${text.slice(-tail)}`;
+}
+
+export function formatDuration(ms) {
+  const value = Number(ms);
+  if (!Number.isFinite(value)) return 'n/a';
+  if (value < 1000) return `${Math.max(0, value).toFixed(value < 10 ? 1 : 0)}ms`;
+  return `${(value / 1000).toFixed(value < 10000 ? 2 : 1)}s`;
+}
+
+export function parseOptionalInt(value) {
+  const raw = String(value || '').trim();
+  if (!raw) return undefined;
+  const num = Number(raw);
+  return Number.isFinite(num) ? Math.trunc(num) : undefined;
+}
+
+export function userFormValue(value) {
+  const text = String(value || '').trim();
+  return text || undefined;
+}

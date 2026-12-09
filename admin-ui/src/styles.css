@@ -603,7 +603,7 @@
   }
 
   .document-table-head-id {
-    @apply left-[96px] z-40 w-[220px] min-w-[220px] max-w-[220px] border-r-slate-400;
+    @apply left-[96px] z-40 border-r-slate-400;
   }
 
   .document-table-head-scroll {
@@ -635,11 +635,19 @@
   }
 
   .document-table-cell-id {
-    @apply sticky left-[96px] z-30 w-[220px] min-w-[220px] max-w-[220px] border-r-slate-400 bg-white font-mono text-xs font-semibold text-slate-900;
+    @apply sticky left-[96px] z-30 border-r-slate-400 bg-white font-mono text-xs font-semibold text-slate-900;
   }
 
   .document-table-cell-value {
     @apply max-w-[300px] font-mono text-xs leading-5 text-slate-800;
+  }
+
+  .record-id-column {
+    @apply w-28 min-w-28 max-w-28;
+  }
+
+  .record-id-button {
+    @apply max-w-full rounded-sm font-mono text-xs font-semibold whitespace-nowrap text-primary-deep underline decoration-panel-line underline-offset-2 hover:text-slate-950 hover:decoration-current focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary;
   }
 
   .document-table-cell-actions {
@@ -1019,11 +1027,13 @@
     @apply flex flex-wrap items-center justify-between gap-3 border-b border-panel-line bg-slate-50 px-4 py-3 sm:px-5;
   }
 
-  .admin-workspace .data-browser-list {
+  .admin-workspace .data-browser-list,
+  .identity-workspace .data-browser-list {
     @apply grid grid-cols-2 gap-1 space-y-0 p-2 lg:block lg:space-y-0.5 lg:p-1.5;
   }
 
-  .admin-workspace .data-browser-item-label {
+  .admin-workspace .data-browser-item-label,
+  .identity-workspace .data-browser-item-label {
     @apply font-sans whitespace-normal;
   }
 
@@ -1279,6 +1289,57 @@
 
   .document-metadata-grid {
     @apply mt-3 grid gap-x-4 gap-y-3 sm:grid-cols-2;
+  }
+
+  .identity-drawer {
+    @apply max-w-[48rem];
+  }
+
+  .identity-drawer .document-metadata-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  @media (max-width: 359px) {
+    .identity-drawer .document-metadata-grid {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+
+  .identity-table input[type="checkbox"] {
+    @apply h-3.5 w-3.5 accent-primary;
+  }
+
+  .identity-table thead th {
+    @apply z-20;
+  }
+
+  .identity-table :is(th, td):last-child {
+    @apply sticky right-0 w-px border-l border-panel-line;
+  }
+
+  .identity-table thead th:last-child {
+    @apply z-30;
+  }
+
+  .identity-table tbody td:last-child {
+    @apply z-10 bg-white;
+  }
+
+  .identity-table tbody tr:nth-child(even) td:last-child {
+    @apply bg-slate-50;
+  }
+
+  .identity-table tbody tr.identity-row-selected,
+  .identity-table tbody tr.identity-row-selected td:last-child {
+    @apply bg-primary-selected;
+  }
+
+  .identity-provider-row {
+    @apply flex flex-wrap items-center justify-between gap-2 p-4;
+  }
+
+  .identity-event-summary {
+    @apply px-4 py-2.5 text-sm hover:bg-primary-soft;
   }
 
   .sqlite-dialog::backdrop {
