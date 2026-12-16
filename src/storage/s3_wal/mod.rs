@@ -27,6 +27,7 @@ use crate::storage::db_path::resolve_db_file;
 use crate::storage::reaper::{ReaperStats, reap_conn};
 use crate::storage::s3_wal::{manifest::Manifest, snapshot::SnapshotMeta};
 use crate::storage::schema::init_schema_with_retry;
+use crate::storage::access::{DbAccess, DbConnection, enable_wal, install_backup, passive_checkpoint, prepare_replace};
 use object_store::{AwsS3ObjectStore, ObjectStore, as_arc, split_s3_uri};
 use replicator::Replicator;
 use tokio::{
@@ -41,6 +42,8 @@ pub struct S3WalEngine {
     base_path: Arc<String>,
     cfg: Arc<S3Config>,
     fts_default_enabled: bool,
+    sqlite_wal_enabled: bool,
+    pub(super) access: DbAccess,
     max_active_dbs: usize,
     conns: Arc<DashMap<String, Connection>>,
     last_accessed: Arc<DashMap<String, u64>>,
@@ -188,6 +191,7 @@ impl S3WalEngine {
         cfg: S3Config,
         fts_default_enabled: bool,
         max_active_dbs: usize,
+        sqlite_wal_enabled: bool,
     ) -> Self {
         let cfg = Arc::new(cfg);
         let store =
@@ -200,6 +204,8 @@ impl S3WalEngine {
             base_path: Arc::new(base_path),
             cfg,
             fts_default_enabled,
+            sqlite_wal_enabled,
+            access: DbAccess::default(),
             max_active_dbs: max_active_dbs.max(1),
             conns: Arc::new(DashMap::new()),
             last_accessed: Arc::new(DashMap::new()),
@@ -233,7 +239,13 @@ impl S3WalEngine {
         }
     }
 
-    pub async fn get_conn(&self, db_path: &str, allow_create: bool) -> AppResult<Connection> {
+    pub async fn get_conn(&self, db_path: &str, allow_create: bool) -> AppResult<DbConnection> {
+        let (key, _) = resolve_db_file(self.base_path.as_str(), db_path)?;
+        let lease = self.access.share(&key)?;
+        Ok(DbConnection::new(self.open_conn(&key, allow_create).await?, lease))
+    }
+
+    pub(super) async fn open_conn(&self, db_path: &str, allow_create: bool) -> AppResult<Connection> {
         let (cache_key, file_path) = resolve_db_file(self.base_path.as_str(), db_path)?;
 
         if let Some(existing) = self.conns.get(&cache_key) {
@@ -256,9 +268,9 @@ impl S3WalEngine {
         let mut exists = tokio::fs::try_exists(&file_path)
             .await
             .map_err(|e| AppError::Internal(format!("failed to check db path: {e}")))?;
+        let mut hydrated_snapshot = None;
         if !exists {
-            self.hydrate_local_from_remote(&cache_key, &file_path, None)
-                .await?;
+            hydrated_snapshot = self.hydrate_local_from_remote(&cache_key, &file_path, None).await?;
             exists = tokio::fs::try_exists(&file_path).await.map_err(|e| {
                 AppError::Internal(format!("failed to check hydrated db path: {e}"))
             })?;
@@ -291,6 +303,9 @@ impl S3WalEngine {
 
         // A hydrated database already exists and keeps its own FTS setting.
         init_schema_with_retry(&conn, !exists && self.fts_default_enabled).await?;
+        if self.sqlite_wal_enabled {
+            enable_wal(&conn).await?;
+        }
 
         // Ensure remote metadata is initialized before connection use.
         // In async replication mode, warm-sync errors should not fail request paths.
@@ -302,7 +317,12 @@ impl S3WalEngine {
                 return Err(err);
             }
         }
-        if let Some(snapshot_id) = self.current_remote_snapshot_id(&cache_key).await? {
+        let snapshot_id = if hydrated_snapshot.is_some() || self.loaded_snapshot_ids.contains_key(&cache_key) {
+            hydrated_snapshot
+        } else {
+            self.current_remote_snapshot_id(&cache_key).await?
+        };
+        if let Some(snapshot_id) = snapshot_id {
             self.loaded_snapshot_ids
                 .insert(cache_key.clone(), snapshot_id);
         }
@@ -310,6 +330,12 @@ impl S3WalEngine {
         self.touch(&cache_key);
         self.conns.insert(cache_key, conn.clone());
         Ok(conn)
+    }
+
+    fn cached_conn(&self, key: &str) -> Option<DbConnection> {
+        let lease = self.access.share(key).ok()?;
+        let conn = self.conns.get(key)?.value().clone();
+        Some(DbConnection::new(conn, lease))
     }
 
     pub async fn db_exists(&self, db_path: &str) -> AppResult<bool> {
@@ -359,6 +385,7 @@ impl S3WalEngine {
         args_json: &str,
     ) -> AppResult<()> {
         let (cache_key, _) = resolve_db_file(self.base_path.as_str(), db_path)?;
+        let _lease = self.access.share(&cache_key)?;
         if self.async_replication {
             self.enqueue_replication_job(&cache_key, sql, args_json)
                 .await?;
@@ -403,11 +430,7 @@ impl S3WalEngine {
         sql: &str,
         args_json: &str,
     ) -> AppResult<()> {
-        let conn = if let Some(conn) = self.conns.get(cache_key).map(|c| c.clone()) {
-            conn
-        } else {
-            self.get_conn(cache_key, false).await?
-        };
+        let conn = self.get_conn(cache_key, false).await?;
         let res = conn
             .execute(
                 "INSERT INTO __kdb_replication_jobs (sql, args_json, status, attempts, updated_at)
@@ -442,22 +465,13 @@ impl S3WalEngine {
         max_concurrency: usize,
     ) -> AppResult<ReaperStats> {
         let mut total = ReaperStats::default();
-        let conns: Vec<(String, Connection)> = self
-            .conns
-            .iter()
-            .map(|entry| (entry.key().clone(), entry.value().clone()))
-            .collect();
-
-        let conns = conns
-            .into_iter()
-            .filter(|(db_path, _)| !is_internal_db_path(db_path))
-            .collect::<Vec<_>>();
-        for chunk in conns.chunks(max_concurrency.max(1)) {
+        let paths = self.loaded_db_paths();
+        for chunk in paths.chunks(max_concurrency.max(1)) {
             let mut jobs = JoinSet::new();
-            for (db_path, conn) in chunk {
+            for db_path in chunk {
+                let Some(conn) = self.cached_conn(db_path) else { continue };
                 let engine = self.clone();
                 let db_path = db_path.clone();
-                let conn = conn.clone();
                 jobs.spawn(async move {
                     let stats =
                         reap_conn(&conn, __kdb_archive_ttl_secs, metric_rollups)
@@ -479,7 +493,8 @@ impl S3WalEngine {
     }
 
     pub async fn clone_db(&self, from_db_path: &str, to_db_path: &str) -> AppResult<()> {
-        let (_, to_file) = resolve_db_file(self.base_path.as_str(), to_db_path)?;
+        let (target, to_file) = resolve_db_file(self.base_path.as_str(), to_db_path)?;
+        let _target = self.access.exclusive(&target)?;
         let to_exists = tokio::fs::try_exists(&to_file)
             .await
             .map_err(|e| AppError::Internal(format!("failed to check target db path: {e}")))?;
@@ -504,7 +519,13 @@ impl S3WalEngine {
     pub async fn backup_db(&self, db_path: &str, backup_db_path: &str) -> AppResult<String> {
         let conn = self.get_conn(db_path, false).await?;
         self.force_sync_snapshot(&conn, db_path).await?;
-        let bytes = dump_db_to_temp_bytes(self.base_path.as_ref(), db_path, &conn).await?;
+        self.backup_db_with_conn(db_path, backup_db_path, &conn).await
+    }
+
+    pub(super) async fn backup_db_with_conn(
+        &self, db_path: &str, backup_db_path: &str, conn: &Connection
+    ) -> AppResult<String> {
+        let bytes = dump_db_to_temp_bytes(self.base_path.as_ref(), db_path, conn).await?;
 
         if backup_db_path.starts_with("s3://") {
             let (target_uri, generated) = resolve_backup_target_s3_uri(backup_db_path, db_path)?;
@@ -576,28 +597,23 @@ impl S3WalEngine {
         };
 
         let (cache_key, file_path) = resolve_db_file(self.base_path.as_str(), db_path)?;
-        if let Some((_k, conn)) = self.conns.remove(&cache_key) {
-            let _ = conn.execute_batch("PRAGMA wal_checkpoint(FULL);").await;
-        }
+        let _exclusive = self.access.exclusive(&cache_key)?;
+        prepare_replace(&file_path, self.conns.get(&cache_key).map(|c| c.value().clone())).await?;
+        self.conns.remove(&cache_key);
         if let Some(parent) = file_path.parent() {
             tokio::fs::create_dir_all(parent)
                 .await
                 .map_err(|e| AppError::Internal(format!("failed to create db path: {e}")))?;
         }
-        tokio::fs::write(&file_path, decoded)
-            .await
-            .map_err(|e| AppError::Internal(format!("failed to write restored db: {e}")))?;
-        let wal = std::path::PathBuf::from(format!("{}-wal", file_path.display()));
-        let shm = std::path::PathBuf::from(format!("{}-shm", file_path.display()));
-        remove_if_exists(&wal).await?;
-        remove_if_exists(&shm).await?;
-        let conn = self.get_conn(db_path, false).await?;
+        install_backup(&file_path, &decoded).await?;
+        let conn = self.open_conn(db_path, false).await?;
         self.force_sync_snapshot(&conn, &cache_key).await?;
         Ok(true)
     }
 
     pub async fn offload_db(&self, db_path: &str) -> AppResult<()> {
         let (cache_key, file_path) = resolve_db_file(self.base_path.as_str(), db_path)?;
+        let _exclusive = self.access.exclusive(&cache_key)?;
         let exists = tokio::fs::try_exists(&file_path)
             .await
             .map_err(|e| AppError::Internal(format!("failed to check db path: {e}")))?;
@@ -605,23 +621,22 @@ impl S3WalEngine {
             return Err(AppError::NotFound(format!("db_path not found: {db_path}")));
         }
 
-        if let Some((_, conn)) = self.conns.remove(&cache_key) {
+        {
+            let conn = self.open_conn(&cache_key, false).await?;
             self.force_sync_snapshot(&conn, &cache_key).await?;
-            let _ = conn.execute_batch("PRAGMA wal_checkpoint(FULL);").await;
+            prepare_replace(&file_path, Some(conn)).await?;
+            self.conns.remove(&cache_key);
         }
 
         self.replicator.sync_once(&cache_key).await?;
 
-        remove_if_exists(&file_path).await?;
-        let wal = std::path::PathBuf::from(format!("{}-wal", file_path.display()));
-        let shm = std::path::PathBuf::from(format!("{}-shm", file_path.display()));
-        remove_if_exists(&wal).await?;
-        remove_if_exists(&shm).await?;
+        super::access::remove_sidecars(&file_path)?;
+        super::access::remove_db_file(&file_path)?;
 
         Ok(())
     }
 
-    pub async fn delete_db(&self, db_path: &str) -> AppResult<(bool, usize)> {
+    pub(super) async fn delete_db_quiesced(&self, db_path: &str) -> AppResult<(bool, usize)> {
         let (cache_key, file_path) = resolve_db_file(self.base_path.as_str(), db_path)?;
         let local_exists = tokio::fs::try_exists(&file_path)
             .await
@@ -633,9 +648,8 @@ impl S3WalEngine {
             return Err(AppError::NotFound(format!("db_path not found: {db_path}")));
         }
 
-        if let Some((_key, conn)) = self.conns.remove(&cache_key) {
-            let _ = conn.execute_batch("PRAGMA wal_checkpoint(FULL);").await;
-        }
+        prepare_replace(&file_path, self.conns.get(&cache_key).map(|c| c.value().clone())).await?;
+        self.conns.remove(&cache_key);
         self.last_accessed.remove(&cache_key);
         self.init_locks.remove(&cache_key);
         self.write_counters.remove(&cache_key);
@@ -658,17 +672,8 @@ impl S3WalEngine {
             remote_objects_deleted = remote_objects_deleted.saturating_add(1);
         }
 
-        remove_if_exists(&file_path).await?;
-        remove_if_exists(&std::path::PathBuf::from(format!(
-            "{}-wal",
-            file_path.display()
-        )))
-        .await?;
-        remove_if_exists(&std::path::PathBuf::from(format!(
-            "{}-shm",
-            file_path.display()
-        )))
-        .await?;
+        super::access::remove_sidecars(&file_path)?;
+        super::access::remove_db_file(&file_path)?;
         Ok((local_exists, remote_objects_deleted))
     }
 
@@ -682,9 +687,13 @@ impl S3WalEngine {
     }
 
     pub async fn sync_db(&self, db_path: &str) -> AppResult<SyncDbResult> {
-        let (cache_key, _) = resolve_db_file(self.base_path.as_str(), db_path)?;
         let conn = self.get_conn(db_path, false).await?;
-        self.force_sync_snapshot(&conn, &cache_key).await?;
+        self.sync_db_with_conn(db_path, &conn).await
+    }
+
+    pub(super) async fn sync_db_with_conn(&self, db_path: &str, conn: &Connection) -> AppResult<SyncDbResult> {
+        let (cache_key, _) = resolve_db_file(self.base_path.as_str(), db_path)?;
+        self.force_sync_snapshot(conn, &cache_key).await?;
         self.write_counters.insert(cache_key, 0);
         let status = self.get_sync_status(db_path).await?;
         Ok(SyncDbResult {
@@ -766,47 +775,59 @@ impl S3WalEngine {
     }
 
     pub async fn hydrate_db(&self, db_path: &str, snapshot_id: Option<&str>) -> AppResult<bool> {
+        self.hydrate_db_inner(db_path, snapshot_id, None).await
+    }
+
+    async fn hydrate_db_inner(
+        &self,
+        db_path: &str,
+        snapshot_id: Option<&str>,
+        refresh: Option<(&str, &(dyn Fn(&str) + Sync))>,
+    ) -> AppResult<bool> {
         let (cache_key, file_path) = resolve_db_file(self.base_path.as_str(), db_path)?;
-        if let Some((_k, conn)) = self.conns.remove(&cache_key) {
-            let _ = conn.execute_batch("PRAGMA wal_checkpoint(FULL);").await;
-        }
-
-        let wal = std::path::PathBuf::from(format!("{}-wal", file_path.display()));
-        let shm = std::path::PathBuf::from(format!("{}-shm", file_path.display()));
-        remove_if_exists(&wal).await?;
-        remove_if_exists(&shm).await?;
-
-        if self.cfg.safe_hydrate {
-            let parent = file_path.parent().ok_or_else(|| {
-                AppError::Internal("invalid db path: missing parent directory".to_string())
-            })?;
-            tokio::fs::create_dir_all(parent)
-                .await
-                .map_err(|e| AppError::Internal(format!("failed to create hydrate dir: {e}")))?;
-
-            let staged = SnapshotTempFile(
-                parent.join(format!("._tmp_hydrate_{}.db", Uuid::new_v4().simple())),
-            );
-            if !self.hydrate_local_from_remote(&cache_key, &staged.0, snapshot_id).await? {
+        let _exclusive = self.access.exclusive(&cache_key)?;
+        // Recheck after admission: a local commit or upload could have happened during discovery.
+        if let Some((expected, _)) = refresh {
+            let current = self.loaded_snapshot_ids.get(&cache_key);
+            if current.as_ref().map(|id| id.as_str()).unwrap_or("") != expected {
                 return Ok(false);
             }
-            if self.cfg.safe_hydrate_quick_check {
-                quick_check_db_file(&staged.0).await?;
+        }
+        if refresh.is_some() {
+            if self.wal_queue.lock().await.iter().any(|record| record.db_path == cache_key) {
+                return Ok(false);
             }
-
-            atomic_replace_db_file(&file_path, &staged.0).await?;
-        } else if !self.hydrate_local_from_remote(&cache_key, &file_path, snapshot_id).await? {
-            return Ok(false);
+            if let Some(conn) = self.conns.get(&cache_key).map(|c| c.value().clone()) {
+                if Self::has_unreplicated_jobs(&conn).await? {
+                    return Ok(false);
+                }
+            } else {
+                return Ok(false);
+            }
         }
 
-        let exists = tokio::fs::try_exists(&file_path)
-            .await
-            .map_err(|e| AppError::Internal(format!("failed to check restored db path: {e}")))?;
-        if !exists {
+        let parent = file_path.parent().ok_or_else(|| {
+            AppError::Internal("invalid db path: missing parent directory".to_string())
+        })?;
+        tokio::fs::create_dir_all(parent).await
+            .map_err(|e| AppError::Internal(format!("failed to create hydrate dir: {e}")))?;
+        let staged = SnapshotTempFile(parent.join(format!("._tmp_hydrate_{}.db", Uuid::new_v4().simple())));
+        let Some(snapshot) = self.hydrate_local_from_remote(&cache_key, &staged.0, snapshot_id).await? else {
             return Ok(false);
+        };
+        if self.cfg.safe_hydrate && self.cfg.safe_hydrate_quick_check {
+            quick_check_db_file(&staged.0).await?;
         }
-
-        let _ = self.get_conn(db_path, false).await?;
+        prepare_replace(&file_path, self.conns.get(&cache_key).map(|c| c.value().clone())).await?;
+        self.conns.remove(&cache_key);
+        super::access::remove_sidecars(&file_path)?;
+        std::fs::rename(&staged.0, &file_path)
+            .map_err(|e| AppError::Internal(format!("failed to activate hydrated db: {e}")))?;
+        if let Some((_, on_refresh)) = refresh {
+            on_refresh(db_path);
+        }
+        self.loaded_snapshot_ids.insert(cache_key, snapshot);
+        let _ = self.open_conn(db_path, false).await?;
         Ok(true)
     }
 
@@ -969,13 +990,10 @@ impl S3WalEngine {
         max_indexes_per_db: usize,
         max_new_per_run: usize,
     ) -> AppResult<Vec<AutoIndexDbReport>> {
-        let conns: Vec<(String, Connection)> = self
-            .conns
-            .iter()
-            .map(|entry| (entry.key().clone(), entry.value().clone()))
-            .collect();
         let mut out = Vec::new();
-        for (db_path, conn) in conns {
+        for db_path in self.loaded_db_paths() {
+            let Some(conn) = self.cached_conn(&db_path) else { continue };
+            self.access.flush_heatmap(&db_path, &conn).await;
             if is_internal_db_path(&db_path) {
                 continue;
             }
@@ -1043,8 +1061,12 @@ impl S3WalEngine {
             .collect::<Vec<_>>();
         let mut closed = 0usize;
         for key in candidates {
+            let Ok(_exclusive) = self.access.exclusive(&key) else { continue };
+            if self.last_accessed.get(&key).is_some_and(|seen| *seen > threshold) {
+                continue;
+            }
             if let Some((_k, conn)) = self.conns.remove(&key) {
-                let _ = conn.execute_batch("PRAGMA wal_checkpoint(FULL);").await;
+                passive_checkpoint(&conn).await;
                 closed += 1;
             }
             self.loaded_snapshot_ids.remove(&key);
@@ -1066,30 +1088,19 @@ impl S3WalEngine {
             return Ok(());
         }
 
-        let victim = self
-            .last_accessed
-            .iter()
-            .filter_map(|entry| {
-                let key = entry.key().clone();
-                if key == opening || !self.conns.contains_key(&key) {
-                    return None;
-                }
-                Some((key, *entry.value()))
-            })
-            .min_by_key(|(_, ts)| *ts)
-            .map(|(key, _)| key)
-            .or_else(|| {
-                self.conns.iter().find_map(|entry| {
-                    (entry.key().as_str() != opening).then(|| entry.key().clone())
-                })
-            });
-
-        if let Some(victim) = victim {
+        let mut candidates = self.conns.iter()
+            .filter(|entry| entry.key() != opening)
+            .map(|entry| (entry.key().clone(), self.last_accessed.get(entry.key()).map_or(0, |ts| *ts)))
+            .collect::<Vec<_>>();
+        candidates.sort_unstable_by_key(|(_, ts)| *ts);
+        for (victim, _) in candidates {
+            let Ok(_exclusive) = self.access.exclusive(&victim) else { continue };
             if let Some((_k, conn)) = self.conns.remove(&victim) {
-                let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);").await;
+                passive_checkpoint(&conn).await;
+                self.loaded_snapshot_ids.remove(&victim);
+                self.last_accessed.remove(&victim);
+                break;
             }
-            self.loaded_snapshot_ids.remove(&victim);
-            self.last_accessed.remove(&victim);
         }
 
         if self.conns.len() >= self.max_active_dbs {
@@ -1245,6 +1256,7 @@ impl S3WalEngine {
     }
 
     async fn has_queued_replication_jobs(&self, db_path: &str) -> AppResult<bool> {
+        let _lease = self.access.share(db_path)?;
         let cached = self.conns.get(db_path).map(|entry| entry.value().clone());
         if let Some(conn) = cached {
             return has_queued_replication_rows(&conn).await;
@@ -1323,6 +1335,7 @@ impl S3WalEngine {
     pub async fn sync_loaded_dbs_from_remote(
         &self,
         max_concurrency: usize,
+        on_refresh: impl Fn(&str) + Clone + Send + Sync + 'static,
     ) -> AppResult<RemoteSyncReport> {
         if !self.cfg.remote_sync_enabled {
             return Ok(RemoteSyncReport::default());
@@ -1337,7 +1350,8 @@ impl S3WalEngine {
             for db_path in chunk {
                 let engine = self.clone();
                 let db_path = db_path.clone();
-                jobs.spawn(async move { engine.sync_one_loaded_db_from_remote(db_path).await });
+                let on_refresh = on_refresh.clone();
+                jobs.spawn(async move { engine.sync_one_loaded_db_from_remote(db_path, &on_refresh).await });
             }
             while let Some(result) = jobs.join_next().await {
                 match result {
@@ -1370,10 +1384,14 @@ impl S3WalEngine {
         Ok(report)
     }
 
-    async fn sync_one_loaded_db_from_remote(&self, db_path: String) -> AppResult<RemoteSyncOne> {
+    async fn sync_one_loaded_db_from_remote(
+        &self,
+        db_path: String,
+        on_refresh: &(dyn Fn(&str) + Sync),
+    ) -> AppResult<RemoteSyncOne> {
         if self.async_replication {
-            let has_pending = if let Some(conn) = self.conns.get(&db_path).map(|v| v.clone()) {
-                self.count_pending_kdb_replication_jobs(&conn).await? > 0
+            let has_pending = if let Some(conn) = self.cached_conn(&db_path) {
+                Self::has_unreplicated_jobs(&conn).await?
             } else {
                 false
             };
@@ -1381,31 +1399,38 @@ impl S3WalEngine {
                 return Ok(RemoteSyncOne::Unchanged);
             }
         }
-        let Some(remote_snapshot_id) = self.current_remote_snapshot_id(&db_path).await? else {
-            return Ok(RemoteSyncOne::SkippedNoSnapshot);
-        };
         let local_snapshot_id = self
             .loaded_snapshot_ids
             .get(&db_path)
             .map(|v| v.clone())
             .unwrap_or_default();
+        let Some(remote_snapshot_id) = self.current_remote_snapshot_id(&db_path).await? else {
+            return Ok(RemoteSyncOne::SkippedNoSnapshot);
+        };
         if local_snapshot_id == remote_snapshot_id {
             return Ok(RemoteSyncOne::Unchanged);
         }
         match self
-            .hydrate_db(&db_path, Some(remote_snapshot_id.as_str()))
+            .hydrate_db_inner(&db_path, Some(remote_snapshot_id.as_str()), Some((&local_snapshot_id, on_refresh)))
             .await
         {
-            Ok(true) => {
-                self.loaded_snapshot_ids
-                    .insert(db_path.clone(), remote_snapshot_id);
-                Ok(RemoteSyncOne::Refreshed)
-            }
-            Ok(false) => Ok(RemoteSyncOne::Failed(format!(
-                "refresh produced no local db for {db_path}"
-            ))),
+            Ok(true) => Ok(RemoteSyncOne::Refreshed),
+            Ok(false) | Err(AppError::Conflict(_)) => Ok(RemoteSyncOne::Unchanged),
             Err(err) => Ok(RemoteSyncOne::Failed(format!("{db_path}: {err}"))),
         }
+    }
+
+    async fn has_unreplicated_jobs(conn: &Connection) -> AppResult<bool> {
+        let mut rows = conn
+            .query(
+                "SELECT 1 FROM __kdb_replication_jobs WHERE status IN ('queued', 'dead_letter') LIMIT 1",
+                (),
+            )
+            .await
+            .map_err(|e| AppError::Internal(format!("check for unreplicated writes failed: {e}")))?;
+        Ok(rows.next().await
+            .map_err(|e| AppError::Internal(format!("read unreplicated writes check failed: {e}")))?
+            .is_some())
     }
 
     async fn count_pending_kdb_replication_jobs(&self, conn: &Connection) -> AppResult<i64> {
@@ -1748,11 +1773,11 @@ impl S3WalEngine {
         db_path: &str,
         local_file: &std::path::Path,
         snapshot_id: Option<&str>,
-    ) -> AppResult<bool> {
+    ) -> AppResult<Option<String>> {
         let _slot = self.snapshot_slots.acquire().await
             .map_err(|e| AppError::Internal(format!("snapshot worker unavailable: {e}")))?;
         let Some(manifest) = self.replicator.read_manifest(db_path).await? else {
-            return Ok(false);
+            return Ok(None);
         };
         let (resolved_snapshot_id, object_key) = resolve_manifest_snapshot(&manifest, snapshot_id)
             .ok_or_else(|| {
@@ -1782,12 +1807,10 @@ impl S3WalEngine {
                 }
                 file.sync_all().await.map_err(|e| AppError::Internal(format!("sync snapshot staging file failed: {e}")))?;
                 drop(file);
-                tokio::fs::rename(&staged.0, local_file).await.map_err(|e| {
+                std::fs::rename(&staged.0, local_file).map_err(|e| {
                     AppError::Internal(format!("install downloaded snapshot failed: {e}"))
                 })?;
-                self.loaded_snapshot_ids
-                    .insert(db_path.to_string(), resolved_snapshot_id);
-                return Ok(true);
+                return Ok(Some(resolved_snapshot_id));
             }
         }
         Err(AppError::NotFound(format!(
@@ -2259,45 +2282,6 @@ async fn remove_if_exists(path: &std::path::Path) -> AppResult<()> {
     Ok(())
 }
 
-async fn atomic_replace_db_file(
-    target_path: &std::path::Path,
-    staged_path: &std::path::Path,
-) -> AppResult<()> {
-    let target_exists = tokio::fs::try_exists(target_path)
-        .await
-        .map_err(|e| AppError::Internal(format!("failed to check target db path: {e}")))?;
-    if !target_exists {
-        tokio::fs::rename(staged_path, target_path)
-            .await
-            .map_err(|e| AppError::Internal(format!("failed to activate hydrated db: {e}")))?;
-        return Ok(());
-    }
-
-    let parent = target_path.parent().ok_or_else(|| {
-        AppError::Internal("invalid target db path: missing parent directory".to_string())
-    })?;
-    let backup_path = parent.join(format!("._tmp_prev_{}.db", Uuid::new_v4().simple()));
-    remove_if_exists(&backup_path).await?;
-
-    tokio::fs::rename(target_path, &backup_path)
-        .await
-        .map_err(|e| AppError::Internal(format!("failed to move existing db aside: {e}")))?;
-
-    match tokio::fs::rename(staged_path, target_path).await {
-        Ok(()) => {
-            let _ = remove_if_exists(&backup_path).await;
-            Ok(())
-        }
-        Err(swap_err) => {
-            let _ = tokio::fs::rename(&backup_path, target_path).await;
-            let _ = remove_if_exists(staged_path).await;
-            Err(AppError::Internal(format!(
-                "failed to swap hydrated db into place: {swap_err}"
-            )))
-        }
-    }
-}
-
 async fn quick_check_db_file(path: &std::path::Path) -> AppResult<()> {
     let db = Builder::new_local(path)
         .build()
@@ -2480,6 +2464,19 @@ mod tests {
         resolve_manifest_snapshot, sanitize_import_filename,
     };
     use crate::storage::s3_wal::{manifest::Manifest, snapshot::SnapshotMeta};
+
+    #[tokio::test]
+    async fn unfinished_replication_jobs_block_a_remote_refresh() {
+        let db = libsql::Builder::new_local(":memory:").build().await.unwrap();
+        let conn = db.connect().unwrap();
+        conn.execute("CREATE TABLE __kdb_replication_jobs (status TEXT)", ()).await.unwrap();
+        assert!(!super::S3WalEngine::has_unreplicated_jobs(&conn).await.unwrap());
+        for status in ["queued", "dead_letter"] {
+            conn.execute("INSERT INTO __kdb_replication_jobs VALUES (?)", [status]).await.unwrap();
+            assert!(super::S3WalEngine::has_unreplicated_jobs(&conn).await.unwrap());
+            conn.execute("DELETE FROM __kdb_replication_jobs", ()).await.unwrap();
+        }
+    }
 
     #[tokio::test]
     async fn snapshot_copy_hashes_and_writes_multiple_chunks() {

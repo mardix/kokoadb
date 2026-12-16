@@ -39,7 +39,7 @@ pub async fn dispatch(
     db_path: &str,
     req: GatewayRequest,
 ) -> AppResult<GatewayResponse> {
-    heap_future(dispatch_inner(state, db_path, req, false)).await
+    heap_future(dispatch_inner(state, db_path, req, false, None)).await
 }
 
 pub async fn dispatch_write_worker(
@@ -47,7 +47,7 @@ pub async fn dispatch_write_worker(
     db_path: &str,
     req: GatewayRequest,
 ) -> AppResult<GatewayResponse> {
-    heap_future(dispatch_inner(state, db_path, req, true)).await
+    heap_future(dispatch_inner(state, db_path, req, true, None)).await
 }
 
 fn heap_future<'a, T>(
@@ -61,6 +61,7 @@ async fn dispatch_inner(
     db_path: &str,
     mut req: GatewayRequest,
     from_write_worker: bool,
+    reader: Option<&libsql::Connection>,
 ) -> AppResult<GatewayResponse> {
     if req.operation == "list_commands" {
         return heap_future(list_commands()).await;
@@ -245,9 +246,27 @@ async fn dispatch_inner(
     if req.operation == "delete_db" {
         return heap_future(delete_db(state, db_path, req)).await;
     }
+    if req.operation == "offload_db" {
+        let mut response = heap_future(offload_db(state, db_path)).await?;
+        invalidate_read_cache_scope(state, db_path, None);
+        if ack_mode_fallback {
+            response.ack_mode = Some("accepted".to_string());
+            response.ack_status = Some("committed_fallback".to_string());
+        }
+        response.committed = Some(true);
+        response.is_async_ack = Some(ack_mode_fallback);
+        return Ok(response);
+    }
 
     let allow_create = matches!(req.operation.as_str(), "insert" | "import_jsonl");
-    let conn = heap_future(state.db_manager.get_conn_with_create(db_path, allow_create)).await?;
+    let writer;
+    let conn = match reader {
+        Some(reader) => reader,
+        None => {
+            writer = heap_future(state.db_manager.get_conn_with_create(db_path, allow_create)).await?;
+            &*writer
+        }
+    };
     let operation = req.operation.clone();
     let payload_for_invalidation = req.payload.clone();
     let mut result = match operation.as_str() {
@@ -272,7 +291,6 @@ async fn dispatch_inner(
         "create_backup" => heap_future(create_backup(state, db_path, req)).await,
         "list_backups" => heap_future(list_backups(&conn, req)).await,
         "tag_backup" => heap_future(tag_backup(&conn, req)).await,
-        "offload_db" => heap_future(offload_db(state, db_path)).await,
         "create_index" => heap_future(create_index_op(&conn, req)).await,
         "drop_index" => heap_future(drop_index_op(&conn, req)).await,
         "list_indexes" => heap_future(list_index_op(&conn)).await,
@@ -295,8 +313,21 @@ async fn dispatch_inner(
         "count" => heap_future(count(state, db_path, &conn, req)).await,
         "sql_execute" => heap_future(sql_execute(state, db_path, &conn, req)).await,
         "aggregate" => heap_future(aggregate(state, db_path, &conn, req)).await,
-        "query" => query(state, db_path, &conn, req).await,
-        "multi_query" => multi_query(state, db_path, &conn, req).await,
+        "query" | "multi_query" => {
+            let run = async {
+                if operation == "query" {
+                    query(state, db_path, conn, req).await
+                } else {
+                    multi_query(state, db_path, conn, req).await
+                }
+            };
+            if reader.is_some() {
+                run.await
+            } else {
+                let lease = std::sync::Arc::new(state.db_manager.database_lease(db_path)?);
+                LOOKUP_DB_LEASE.scope(lease, run).await
+            }
+        }
         "create_download_url" => heap_future(create_download_url(state, db_path, &conn, req)).await,
         "export_jsonl" => heap_future(export_jsonl(state, db_path, &conn, req)).await,
         "import_jsonl" => heap_future(import_jsonl(state, db_path, &conn, req)).await,
@@ -369,3 +400,4 @@ include!("dispatcher/tx_mutation.rs");
 include!("dispatcher/query_support.rs");
 include!("dispatcher/lookup_support.rs");
 include!("dispatcher/runtime_support.rs");
+include!("dispatcher/http_reads.rs");

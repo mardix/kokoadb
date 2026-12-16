@@ -963,7 +963,9 @@ async fn run_metrics_query_spec(
             metrics.insert(metric.alias.clone(), value);
         }
         item.insert("metrics".to_string(), Value::Object(metrics));
-        items.push(Value::Object(item));
+        let item = Value::Object(item);
+        track_read_value(&item)?;
+        items.push(item);
     }
 
     Ok(json!({
@@ -1028,7 +1030,9 @@ fn compile_metric_events_filter(filter: &Value) -> AppResult<CompiledMetricEvent
                     nested.push(format!("({})", compiled.sql));
                     binds.extend(compiled.binds);
                 }
-                parts.push(nested.join(if key == "$and" { " AND " } else { " OR " }));
+                let joiner = if key == "$and" { " AND " } else { " OR " };
+                // Grouped, because sibling conditions are joined with AND.
+                parts.push(format!("({})", nested.join(joiner)));
             }
             _ => compile_metric_events_filter_field(key, value, &mut parts, &mut binds)?,
         }
@@ -1508,5 +1512,26 @@ mod metric_rollup_tests {
         let data = run_metrics_query_spec(&conn, &spec, true).await.unwrap();
         assert_eq!(data["count"], 0);
         assert_eq!(data["warnings"][0]["code"], "incomplete_history");
+    }
+
+    #[tokio::test]
+    async fn metric_filter_groups_keep_their_sibling_conditions() {
+        let db = libsql::Builder::new_local(":memory:").build().await.unwrap();
+        let conn = db.connect().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE m (event TEXT, tenant_id TEXT, user_id TEXT);
+             INSERT INTO m VALUES ('a','t1','u1'), ('b','t1','u2'), ('c','t2','u1'), ('d','t3','u1');",
+        )
+        .await
+        .unwrap();
+        let filter = json!({"$or": [{"tenant_id": "t1"}, {"tenant_id": "t2"}], "user_id": "u1"});
+        let compiled = compile_metric_events_filter(&filter).unwrap();
+        let sql = format!("SELECT event FROM m WHERE ({}) ORDER BY 1", compiled.sql);
+        let mut rows = conn.query(&sql, compiled.binds).await.unwrap();
+        let mut events = Vec::new();
+        while let Some(row) = rows.next().await.unwrap() {
+            events.push(row.get::<String>(0).unwrap());
+        }
+        assert_eq!(events, ["a", "c"]);
     }
 }

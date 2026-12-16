@@ -1223,6 +1223,9 @@ fn invalidate_read_cache_after_write(
 }
 
 async fn get_cached_read(state: &AppState, meta: &CacheKeyMeta) -> Option<Value> {
+    if !read_cache_is_current(state) {
+        return None;
+    }
     match meta.policy {
         CachePolicy::Default => state.read_cache.get(&meta.key).await.map(|item| item.data.clone()),
         CachePolicy::CustomTtl(_) => state.get_ttl_override_cache(&meta.key),
@@ -1231,6 +1234,9 @@ async fn get_cached_read(state: &AppState, meta: &CacheKeyMeta) -> Option<Value>
 }
 
 async fn put_cached_read(state: &AppState, meta: &CacheKeyMeta, data: Value) {
+    if !read_cache_is_current(state) {
+        return;
+    }
     match meta.policy {
         CachePolicy::Default => {
             state.put_default_read_cache(meta.key.clone(), data).await;

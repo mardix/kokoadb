@@ -8,9 +8,7 @@ async fn count(
 ) -> AppResult<GatewayResponse> {
     let payload = req.payload;
     let observed_paths = observed_query_paths(&payload);
-    if !observed_paths.is_empty() {
-        let _ = bump_query_heatmap(conn, &observed_paths).await;
-    }
+    observe_read_paths(state, db_path, conn, &observed_paths).await;
     let cache_meta = cache_key_for_read(state, db_path, "count", &payload)?;
     if let Some(meta) = cache_meta.as_ref() {
         if let Some(cached) = get_cached_read(state, meta).await {
@@ -104,9 +102,16 @@ async fn sql_execute(
                 let raw = row.get_value(idx).map_err(|e| {
                     AppError::Internal(format!("sql_execute cell read failed: {e}"))
                 })?;
+                match &raw {
+                    libsql::Value::Text(value) => check_read_cell(value.len())?,
+                    libsql::Value::Blob(value) => check_read_cell(value.len())?,
+                    _ => {}
+                }
                 obj.insert(name, libsql_value_to_json(raw));
             }
-            items.push(Value::Object(obj));
+            let value = Value::Object(obj);
+            track_read_value(&value)?;
+            items.push(value);
         }
 
         let data = json!({
@@ -248,9 +253,7 @@ async fn execute_query_inner(
         || namespace_scope_force_include(&namespace_scope);
     let include_metadata = payload.include_metadata.unwrap_or(false);
     let observed_paths = observed_query_paths(&payload);
-    if !observed_paths.is_empty() {
-        let _ = bump_query_heatmap(conn, &observed_paths).await;
-    }
+    observe_read_paths(state, db_path, conn, &observed_paths).await;
     let source = resolve_source(&payload);
     let user_scope = document_user_scope(&payload)?;
     let explicit_ids = explicit_ids_from_query_filter(payload.filter.as_ref())?;
@@ -322,6 +325,7 @@ async fn execute_query_inner(
         let raw: String = row
             .get(0)
             .map_err(|e| AppError::Internal(format!("row decode failed: {e}")))?;
+        check_read_cell(raw.len())?;
         let mut value = serde_json::from_str::<Value>(&raw)
             .map_err(|e| AppError::Internal(format!("json decode failed: {e}")))?;
         let user_id: Option<String> = row
@@ -362,6 +366,7 @@ async fn execute_query_inner(
                 }
             }
         }
+        track_read_value(&value)?;
         out.push(value);
     }
 
@@ -391,6 +396,7 @@ async fn execute_query_inner(
                             obj.insert("_namespace".to_string(), Value::String(ns.clone()));
                         }
                     }
+                    track_read_value(&item)?;
                     pending.insert(id.clone(), item);
                 }
             }
@@ -480,6 +486,7 @@ async fn multi_query_inner(
     for query in queries {
         match execute_query(state, db_path, conn, query.payload).await {
             Ok(data) => {
+                track_read_value(&data)?;
                 succeeded += 1;
                 results.push(json!({
                     "alias": query.alias,
@@ -806,9 +813,7 @@ async fn execute_query_fts(
     }
 
     let observed_paths = observed_query_paths(&payload);
-    if !observed_paths.is_empty() {
-        let _ = bump_query_heatmap(conn, &observed_paths).await;
-    }
+    observe_read_paths(state, db_path, conn, &observed_paths).await;
     let cache_meta = cache_key_for_read(state, db_path, "query", &payload)?;
     if let Some(meta) = cache_meta.as_ref() {
         if let Some(cached) = get_cached_read(state, meta).await {
@@ -877,6 +882,7 @@ async fn execute_query_fts(
         let raw: String = row
             .get(0)
             .map_err(|e| AppError::Internal(format!("search row decode failed: {e}")))?;
+        check_read_cell(raw.len())?;
         let mut value = serde_json::from_str::<Value>(&raw)
             .map_err(|e| AppError::Internal(format!("search json decode failed: {e}")))?;
         let user_id: Option<String> = row
@@ -918,6 +924,7 @@ async fn execute_query_fts(
         if let Some(obj) = value.as_object_mut() {
             obj.insert("_search_score".to_string(), json!(score));
         }
+        track_read_value(&value)?;
         out.push(value);
     }
 

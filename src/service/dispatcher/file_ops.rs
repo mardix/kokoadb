@@ -176,7 +176,9 @@ async fn file_query(conn: &libsql::Connection, req: GatewayRequest) -> AppResult
         .await
         .map_err(|e| AppError::Internal(format!("file_query row read failed: {e}")))?
     {
-        items.push(file_from_row(&row)?);
+        let item = file_from_row(&row)?;
+        track_read_value(&item)?;
+        items.push(item);
     }
     let (next_offset, prev_offset) = build_offsets(total_items, items.len(), limit, offset);
     Ok(GatewayResponse::ok(Some(json!({

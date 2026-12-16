@@ -1,6 +1,7 @@
 //! Storage abstraction modules for local and s3 backends.
 
 pub mod auto_index;
+pub(crate) mod access;
 pub mod backup;
 pub mod db_path;
 pub mod local;

@@ -125,6 +125,7 @@ enum QueuedWriteMode {
 }
 
 struct QueuedWrite {
+    lease: Option<crate::storage::access::DbLease>,
     memory: ByteReservation,
     db_path: String,
     request: GatewayRequest,
@@ -515,6 +516,7 @@ impl AppState {
         request.payload.commit = Some(true);
         let sender = self.get_or_create_write_sender(db_path);
         match sender.try_send(QueuedWrite {
+            lease: Some(self.db_manager.database_lease(db_path)?),
             memory: WRITE_PAYLOADS.track(serialized_bytes(&request.payload)),
             db_path: db_path.to_string(),
             request,
@@ -547,6 +549,11 @@ impl AppState {
         let (response_tx, response_rx) = oneshot::channel();
         match sender
             .send(QueuedWrite {
+                lease: if matches!(request.operation.as_str(), "delete_db" | "offload_db") {
+                    None
+                } else {
+                    Some(self.db_manager.database_lease(db_path)?)
+                },
                 memory: WRITE_PAYLOADS.track(serialized_bytes(&request.payload)),
                 db_path: db_path.to_string(),
                 request,
@@ -584,6 +591,7 @@ impl AppState {
         let (response_tx, response_rx) = oneshot::channel();
         match sender
             .send(QueuedWrite {
+                lease: Some(self.db_manager.database_lease(db_path)?),
                 memory: WRITE_PAYLOADS.track(serialized_bytes(&request.payload)),
                 db_path: db_path.to_string(),
                 request,
@@ -734,6 +742,7 @@ impl AppState {
                 let Some(item) = next else {
                     break;
                 };
+                let _lease = item.lease;
                 let _memory = item.memory;
                 if item
                     .response_tx
@@ -1184,6 +1193,7 @@ mod write_queue_tests {
 
     fn queued_write() -> QueuedWrite {
         QueuedWrite {
+            lease: None,
             memory: WRITE_PAYLOADS.track(0),
             db_path: "app/main".to_string(),
             request: GatewayRequest {

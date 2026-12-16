@@ -4,6 +4,7 @@ use crate::{
     config::{StorageConfig, StorageMode},
     error::AppResult,
     storage::{
+        access::{DbAccess, DbConnection, DbLease, ReaderSlots, open_http_reader},
         auto_index::AutoIndexDbReport,
         backup::AutoBackupCycleReport,
         local::LocalEngine,
@@ -26,6 +27,7 @@ pub struct MultiDbManager {
     backend: StorageBackend,
     data_dir: String,
     max_active_dbs: usize,
+    sqlite_wal_enabled: bool,
 }
 
 #[derive(serde::Serialize)]
@@ -45,12 +47,14 @@ enum StorageBackend {
 impl MultiDbManager {
     pub fn new(cfg: StorageConfig, fts_default_enabled: bool, max_active_dbs: usize) -> Self {
         let data_dir = cfg.data_dir.clone();
+        let sqlite_wal_enabled = cfg.sqlite_wal_enabled;
         let backend = match cfg.mode {
             StorageMode::Local => {
                 StorageBackend::Local(LocalEngine::new(
                     cfg.data_dir,
                     fts_default_enabled,
                     max_active_dbs,
+                    sqlite_wal_enabled,
                 ))
             }
             StorageMode::S3 => {
@@ -79,6 +83,7 @@ impl MultiDbManager {
                     s3_cfg,
                     fts_default_enabled,
                     max_active_dbs,
+                    sqlite_wal_enabled,
                 ))
             }
         };
@@ -87,7 +92,49 @@ impl MultiDbManager {
             backend,
             data_dir,
             max_active_dbs: max_active_dbs.max(1),
+            sqlite_wal_enabled,
         }
+    }
+
+    fn access(&self) -> &DbAccess {
+        match &self.backend {
+            StorageBackend::Local(engine) => &engine.access,
+            StorageBackend::S3(engine) => &engine.access,
+        }
+    }
+
+    pub(crate) fn http_readers_enabled(&self) -> bool {
+        self.sqlite_wal_enabled
+    }
+
+    pub(crate) fn database_lease(&self, db: &str) -> AppResult<DbLease> {
+        let (key, _) = super::db_path::resolve_db_file(&self.data_dir, db)?;
+        self.access().share(&key)
+    }
+
+    pub(crate) async fn http_reader_slots(&self, db: &str) -> AppResult<ReaderSlots> {
+        let (key, _) = super::db_path::resolve_db_file(&self.data_dir, db)?;
+        self.access().reader_slots(&key).await
+    }
+
+    pub(crate) async fn open_http_reader(&self, db: &str) -> AppResult<DbConnection> {
+        let (key, path) = super::db_path::resolve_db_file(&self.data_dir, db)?;
+        let lease = self.access().share(&key)?;
+        // Initialize or hydrate through the normal path; this never creates a database.
+        let _ = self.get_conn_with_create(&key, false).await?;
+        Ok(DbConnection::new(open_http_reader(&path).await?, lease))
+    }
+
+    pub(crate) fn record_http_reader_timeout(&self) {
+        self.access().record_reader_timeout();
+    }
+
+    pub(crate) fn http_reader_stats(&self) -> serde_json::Value {
+        self.access().reader_stats(self.sqlite_wal_enabled)
+    }
+
+    pub(crate) fn observe_read_query(&self, db: &str, paths: &[String]) {
+        self.access().observe_query(db.trim(), paths);
     }
 
     pub async fn storage_info(&self) -> StorageInfo {
@@ -120,7 +167,7 @@ impl MultiDbManager {
         &self,
         db_path: &str,
         allow_create: bool,
-    ) -> AppResult<libsql::Connection> {
+    ) -> AppResult<DbConnection> {
         match &self.backend {
             StorageBackend::Local(engine) => engine.get_conn(db_path, allow_create).await,
             StorageBackend::S3(engine) => engine.get_conn(db_path, allow_create).await,
@@ -212,15 +259,33 @@ impl MultiDbManager {
         }
     }
 
-    pub async fn delete_db(&self, db_path: &str) -> AppResult<DeleteDbStorageResult> {
-        let (local_deleted, remote_objects_deleted) = match &self.backend {
-            StorageBackend::Local(engine) => engine.delete_db(db_path).await?,
-            StorageBackend::S3(engine) => engine.delete_db(db_path).await?,
+    pub async fn archive_and_delete_db(
+        &self,
+        db_path: &str,
+        backup_target: &str,
+    ) -> AppResult<(Option<SyncDbResult>, String, DeleteDbStorageResult)> {
+        let (key, _) = super::db_path::resolve_db_file(&self.data_dir, db_path)?;
+        // No write may slip between the final backup and file removal.
+        let _exclusive = self.access().exclusive(&key)?;
+        let (snapshot, backup, (local_deleted, remote_objects_deleted)) = match &self.backend {
+            StorageBackend::Local(engine) => {
+                let conn = engine.open_conn(&key, false).await?;
+                let backup = engine.backup_db_with_conn(&key, backup_target, &conn).await?;
+                drop(conn);
+                (None, backup, engine.delete_db_quiesced(&key).await?)
+            }
+            StorageBackend::S3(engine) => {
+                let conn = engine.open_conn(&key, false).await?;
+                let snapshot = engine.sync_db_with_conn(&key, &conn).await?;
+                let backup = engine.backup_db_with_conn(&key, backup_target, &conn).await?;
+                drop(conn);
+                (Some(snapshot), backup, engine.delete_db_quiesced(&key).await?)
+            }
         };
-        Ok(DeleteDbStorageResult {
+        Ok((snapshot, backup, DeleteDbStorageResult {
             local_deleted,
             remote_objects_deleted,
-        })
+        }))
     }
 
     pub async fn load_db(&self, db_path: &str) -> AppResult<bool> {
@@ -515,9 +580,10 @@ impl MultiDbManager {
     pub async fn sync_loaded_dbs_from_remote(
         &self,
         max_concurrency: usize,
+        on_refresh: impl Fn(&str) + Clone + Send + Sync + 'static,
     ) -> AppResult<RemoteSyncReport> {
         match &self.backend {
-            StorageBackend::S3(engine) => engine.sync_loaded_dbs_from_remote(max_concurrency).await,
+            StorageBackend::S3(engine) => engine.sync_loaded_dbs_from_remote(max_concurrency, on_refresh).await,
             StorageBackend::Local(_) => Ok(RemoteSyncReport::default()),
         }
     }

@@ -321,6 +321,7 @@ async fn fetch_docs_for_compute(
             .map_err(|e| AppError::Internal(format!("compute fetch row decode failed: {e}")))?;
         let doc = serde_json::from_str::<Value>(&raw)
             .map_err(|e| AppError::Internal(format!("compute fetch json decode failed: {e}")))?;
+        track_read_value(&doc)?;
         docs.push(doc);
     }
     Ok(docs)

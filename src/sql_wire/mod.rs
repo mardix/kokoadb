@@ -521,6 +521,8 @@ impl Backend {
             .await
             .map_err(|_| timed_out())?
             .map_err(|_| wire_error("58000", "SQL listener is unavailable"))?;
+        let lease = self.manager.database_lease(&db)
+            .map_err(|err| wire_error("55006", err.to_string()))?;
         if !tokio::fs::try_exists(&path).await.unwrap_or(false) {
             ensure_loaded(
                 &self.manager,
@@ -529,7 +531,7 @@ impl Backend {
             )
             .await?;
         }
-        let reader = open_reader(path, internal_catalog).await?;
+        let reader = Arc::new((open_reader(path, internal_catalog).await?, lease));
         let deadline = self.limit.saturating_sub(start.elapsed());
         let expires = std::time::Instant::now() + deadline;
         let runtime = tokio::runtime::Handle::current();
@@ -540,7 +542,7 @@ impl Backend {
                 return Err(timed_out());
             }
             runtime.block_on(collect(
-                &worker_reader,
+                &worker_reader.0,
                 &sql,
                 params,
                 format,
@@ -552,7 +554,7 @@ impl Backend {
             Ok(result) => result.map_err(|_| wire_error("58000", "SQL query worker failed"))?,
             Err(_) => {
                 work.abort();
-                let _ = reader.interrupt();
+                let _ = reader.0.interrupt();
                 Err(timed_out())
             }
         }

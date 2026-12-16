@@ -70,7 +70,7 @@ fn normalize_db_path(input: &str) -> AppResult<String> {
 
     let mut segments = Vec::new();
     for seg in trimmed.split('/') {
-        if seg.is_empty() {
+        if seg.is_empty() || seg == "." {
             return Err(AppError::BadRequest("invalid db_path".to_string()));
         }
         if !seg

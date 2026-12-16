@@ -377,6 +377,7 @@ async fn user_query(conn: &libsql::Connection, req: GatewayRequest) -> AppResult
     {
         let mut item = identity_user_from_row(&row)?;
         enrich_identity_user(conn, &mut item).await?;
+        track_read_value(&item)?;
         items.push(item);
     }
     let (next_offset, prev_offset) = build_offsets(total_items, items.len(), limit, offset);

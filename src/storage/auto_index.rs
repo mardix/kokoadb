@@ -182,17 +182,22 @@ pub async fn bump_query_heatmap(conn: &Connection, paths: &[String]) -> AppResul
         if !is_valid_index_path(&p) {
             continue;
         }
-        conn.execute(
-            "INSERT INTO __kdb_query_heatmap(path, hit_count, last_hit, is_indexed)
-             VALUES (?, 1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), 0)
-             ON CONFLICT(path) DO UPDATE SET
-               hit_count = hit_count + 1,
-               last_hit = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')",
-            libsql::params![p],
-        )
-        .await
-        .map_err(|e| AppError::Internal(format!("heatmap upsert failed: {e}")))?;
+        record_query_heatmap_hits(conn, &p, 1).await?;
     }
+    Ok(())
+}
+
+pub(super) async fn record_query_heatmap_hits(conn: &Connection, path: &str, hits: i64) -> AppResult<()> {
+    conn.execute(
+        "INSERT INTO __kdb_query_heatmap(path, hit_count, last_hit, is_indexed)
+         VALUES (?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), 0)
+         ON CONFLICT(path) DO UPDATE SET
+           hit_count = hit_count + excluded.hit_count,
+           last_hit = excluded.last_hit",
+        libsql::params![path, hits],
+    )
+    .await
+    .map_err(|e| AppError::Internal(format!("heatmap upsert failed: {e}")))?;
     Ok(())
 }
 

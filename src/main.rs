@@ -391,6 +391,7 @@ async fn main() {
     if matches!(mode, StorageMode::S3) && remote_sync_enabled {
         let remote_sync_manager = app_state.db_manager.clone();
         let remote_sync_log = app_state.system_catalog.clone();
+        let remote_sync_state = app_state.clone();
         tokio::spawn(async move {
             let running = Arc::new(AtomicBool::new(false));
             let mut error_streak = 0u32;
@@ -400,8 +401,12 @@ async fn main() {
                 if running.swap(true, Ordering::SeqCst) {
                     continue;
                 }
+                let state = remote_sync_state.clone();
                 match remote_sync_manager
-                    .sync_loaded_dbs_from_remote(sync_concurrency)
+                    .sync_loaded_dbs_from_remote(sync_concurrency, move |db| {
+                        state.bump_broadcast_epoch(db);
+                        state.bump_any_scope_epoch(db);
+                    })
                     .await
                 {
                     Ok(report) => {
@@ -639,6 +644,7 @@ mod write_coordinator_repro_tests {
                 mode: StorageMode::Local,
                 data_dir: data_dir.clone(),
                 s3: None,
+                sqlite_wal_enabled: true,
             },
             true,
             10,
@@ -1066,6 +1072,10 @@ mod write_coordinator_repro_tests {
                 ..Default::default()
             },
         };
+        let busy = crate::service::dispatcher::dispatch(&state, db_path, delete_db_request.clone())
+            .await;
+        assert!(matches!(busy, Err(crate::error::AppError::Conflict(_))));
+        drop(conn);
         let delete_db_response =
             crate::service::dispatcher::dispatch(&state, db_path, delete_db_request)
                 .await

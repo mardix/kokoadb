@@ -647,7 +647,7 @@ mod tests {
     async fn fts_default_only_applies_when_creating_a_database() {
         let root = std::env::temp_dir().join(format!("kokoa_fts_{}", Uuid::new_v4().simple()));
         let path = root.to_string_lossy().into_owned();
-        let engine = crate::storage::local::LocalEngine::new(path.clone(), false, 1);
+        let engine = crate::storage::local::LocalEngine::new(path.clone(), false, 1, true);
         let conn = engine.get_conn("manual", true).await.unwrap();
         assert_eq!(get_bool_config(&conn, "fts_enabled").await.unwrap(), Some(false));
         assert!(conn.query("SELECT id FROM __kdb_documents_fts", ()).await.is_err());
@@ -661,7 +661,7 @@ mod tests {
         drop(conn);
         drop(engine);
 
-        let engine = crate::storage::local::LocalEngine::new(path.clone(), true, 1);
+        let engine = crate::storage::local::LocalEngine::new(path.clone(), true, 1, true);
         let conn = engine.get_conn("manual", false).await.unwrap();
         assert_eq!(get_bool_config(&conn, "fts_enabled").await.unwrap(), Some(false));
         assert!(conn.query("SELECT id FROM __kdb_documents_fts", ()).await.is_err());
@@ -670,7 +670,7 @@ mod tests {
         drop(conn);
         drop(engine);
 
-        let engine = crate::storage::local::LocalEngine::new(path, true, 1);
+        let engine = crate::storage::local::LocalEngine::new(path, true, 1, true);
         let conn = engine.get_conn("manual", false).await.unwrap();
         assert_eq!(get_bool_config(&conn, "fts_enabled").await.unwrap(), Some(false));
         let mut rows = conn

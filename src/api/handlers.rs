@@ -9,7 +9,7 @@ use axum::{
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd, html};
 use serde_json::json;
-use std::{collections::HashMap, fs, time::Duration};
+use std::{collections::HashMap, fs};
 
 use crate::{
     api::dto::{GatewayRequest, GatewayResponse, NamespaceSelector},
@@ -64,15 +64,7 @@ pub async fn gateway(
     } else {
         Some(state.begin_db_request(db_path.as_str(), is_write))
     };
-    let fut = dispatcher::dispatch(&state, &db_path, request);
-    let result =
-        match tokio::time::timeout(Duration::from_millis(state.operation_timeout_ms), fut).await {
-            Ok(res) => res.map(Json),
-            Err(_) => Err(AppError::Timeout(format!(
-                "operation timed out after {} ms",
-                state.operation_timeout_ms
-            ))),
-        };
+    let result = dispatcher::dispatch_http(&state, &db_path, request).await.map(Json);
     if let Some(guard) = stats_guard {
         guard.finish(result.is_ok());
     }

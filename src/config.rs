@@ -52,6 +52,7 @@ pub struct StorageConfig {
     pub mode: StorageMode,
     pub data_dir: String,
     pub s3: Option<S3Config>,
+    pub sqlite_wal_enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -317,6 +318,9 @@ impl KongodbConfig {
                 access_key: env_nonempty("KOKOADB_ACCESS_KEY"),
             },
             storage: StorageConfig {
+                sqlite_wal_enabled: env_nonempty("KOKOADB_SQLITE_WAL_ENABLED")
+                    .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                    .unwrap_or(matches!(mode, StorageMode::Local)),
                 mode,
                 data_dir: env_value("KOKOADB_DATA_DIR").unwrap_or_else(|| "./data".to_string()),
                 s3: Some(S3Config {

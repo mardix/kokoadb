@@ -65,7 +65,8 @@ fn compile_filter_on_base(
                     parts.push(format!("NOT ({})", nested_sql.join(" OR ")));
                 } else {
                     let joiner = if key == "$and" { " AND " } else { " OR " };
-                    parts.push(nested_sql.join(joiner));
+                    // Grouped, because sibling conditions are joined with AND.
+                    parts.push(format!("({})", nested_sql.join(joiner)));
                 }
             }
             "$not" => {
@@ -672,5 +673,58 @@ mod tests {
             .expect("scalar array operator should compile");
         assert!(compiled.sql.contains(".value"));
         assert_eq!(compiled.binds.len(), 1);
+    }
+
+    /// Runs a filter against real rows and returns the matching ids.
+    async fn matching(filter: serde_json::Value) -> Vec<String> {
+        let db = libsql::Builder::new_local(":memory:").build().await.unwrap();
+        let conn = db.connect().unwrap();
+        conn.execute("CREATE TABLE docs (data TEXT)", ()).await.unwrap();
+        for doc in [
+            json!({"_id": "a", "site": "x", "year": 2025, "status": "live"}),
+            json!({"_id": "b", "site": "x", "year": 2026, "status": "live"}),
+            json!({"_id": "c", "year": 2026, "status": "live"}),
+            json!({"_id": "d", "year": 2026, "status": "draft"}),
+            json!({"_id": "e", "site": "y", "year": 2026, "status": "live"}),
+            json!({"_id": "f", "items": [{"sku": "x", "qty": 0}, {"sku": "y", "qty": 9}]}),
+            json!({"_id": "g", "items": [{"sku": "x", "qty": 3}]}),
+        ] {
+            conn.execute("INSERT INTO docs VALUES (?)", [doc.to_string()]).await.unwrap();
+        }
+        let compiled = build_where(&filter).unwrap();
+        let sql = format!("SELECT data ->> '$._id' FROM docs WHERE ({}) ORDER BY 1", compiled.sql);
+        let mut rows = conn.query(&sql, compiled.binds).await.unwrap();
+        let mut ids = Vec::new();
+        while let Some(row) = rows.next().await.unwrap() {
+            ids.push(row.get::<String>(0).unwrap());
+        }
+        ids
+    }
+
+    #[tokio::test]
+    async fn logical_groups_keep_their_sibling_conditions() {
+        let either = json!([{"site": "x"}, {"site": {"$exists": false}}]);
+        for (filter, expected) in [
+            (json!({"$or": either, "year": 2026}), vec!["b", "c", "d"]),
+            (json!({"$or": either, "year": {"$gte": 2026}, "status": "live"}), vec!["b", "c"]),
+            (
+                json!({"$or": either, "$and": [{"year": 2026}, {"status": "draft"}]}),
+                vec!["d"],
+            ),
+            (json!({"$or": either, "$nor": [{"status": "draft"}], "year": 2026}), vec!["b", "c"]),
+            (json!({"$not": {"$or": either, "year": 2026}, "status": "live"}), vec!["a", "e"]),
+            // Nested: the inner $or has a sibling of its own.
+            (
+                json!({"$or": [{"_id": "e"}, {"$or": either, "status": "draft"}], "year": 2026}),
+                vec!["d", "e"],
+            ),
+            // Inside an array element too.
+            (
+                json!({"items": {"$elemMatch": {"$or": [{"sku": "x"}, {"sku": "z"}], "qty": {"$gt": 0}}}}),
+                vec!["g"],
+            ),
+        ] {
+            assert_eq!(matching(filter.clone()).await, expected, "{filter}");
+        }
     }
 }

@@ -78,46 +78,64 @@ async fn execute_lookup_scope(
     let semaphore = std::sync::Arc::new(Semaphore::new(state.query_lookup_max_concurrency));
 
     for level in levels {
-        let docs_snapshot = docs.clone();
-        let roots_snapshot = roots.clone();
-        let parents_snapshot = parents_owned.clone();
-        let state_snapshot = state.clone();
-        let mut join_set = JoinSet::new();
-        for alias in level {
-            let Some(spec) = specs.get(&alias).cloned() else {
-                continue;
-            };
-            let conn_owned = conn.clone();
-            let docs_owned = docs_snapshot.clone();
-            let roots_owned = roots_snapshot.clone();
-            let parents_owned_level = parents_snapshot.clone();
-            let sem = semaphore.clone();
-            let state_owned = state_snapshot.clone();
-            join_set.spawn(async move {
-                let _permit = sem
-                    .acquire_owned()
-                    .await
-                    .map_err(|_| AppError::Internal("lookup semaphore closed".to_string()))?;
+        let mut level_results = Vec::<(String, Vec<LookupResolution>)>::new();
+        if isolated_http_read() {
+            // A read snapshot uses one SQLite connection. Evaluate siblings without
+            // cloning the input or leaving detached work on the async executor.
+            for alias in level {
                 let results = compute_lookup_for_docs(
-                    &conn_owned,
-                    &docs_owned,
-                    &roots_owned,
-                    parents_owned_level.as_ref(),
-                    &spec,
+                    conn,
+                    docs,
+                    roots,
+                    parents_owned.as_ref(),
+                    &specs[&alias],
                     depth,
                     max_depth,
-                    &state_owned,
+                    state,
                 )
                 .await?;
-                Ok::<(String, Vec<LookupResolution>), AppError>((alias, results))
-            });
-        }
+                level_results.push((alias, results));
+            }
+        } else {
+            let mut join_set = JoinSet::new();
+            for alias in level {
+                let spec = specs[&alias].clone();
+                let guarded = (conn.clone(), LOOKUP_DB_LEASE.try_with(Clone::clone).ok());
+                let docs_owned = docs.clone();
+                let roots_owned = roots.clone();
+                let parents_owned_level = parents_owned.clone();
+                let sem = semaphore.clone();
+                let state_owned = state.clone();
+                join_set.spawn(async move {
+                    // Keep the connection and lease together even if the parent times out.
+                    let guarded = guarded;
+                    let _permit = sem
+                        .acquire_owned()
+                        .await
+                        .map_err(|_| AppError::Internal("lookup semaphore closed".to_string()))?;
+                    let run = compute_lookup_for_docs(
+                        &guarded.0,
+                        &docs_owned,
+                        &roots_owned,
+                        parents_owned_level.as_ref(),
+                        &spec,
+                        depth,
+                        max_depth,
+                        &state_owned,
+                    );
+                    let results = match &guarded.1 {
+                        Some(lease) => LOOKUP_DB_LEASE.scope(lease.clone(), run).await,
+                        None => run.await,
+                    }?;
+                    Ok::<(String, Vec<LookupResolution>), AppError>((alias, results))
+                });
+            }
 
-        let mut level_results = Vec::<(String, Vec<LookupResolution>)>::new();
-        while let Some(task) = join_set.join_next().await {
-            let output =
-                task.map_err(|e| AppError::Internal(format!("lookup task join failed: {e}")))?;
-            level_results.push(output?);
+            while let Some(task) = join_set.join_next().await {
+                let output =
+                    task.map_err(|e| AppError::Internal(format!("lookup task join failed: {e}")))?;
+                level_results.push(output?);
+            }
         }
 
         for (alias, results) in level_results {
@@ -199,6 +217,7 @@ async fn compute_lookup_for_docs(
             &mut request_cache,
         )
         .await?;
+        track_read_value(&resolution.value)?;
         out.push(resolution);
     }
     Ok(out)
@@ -637,6 +656,7 @@ async fn fetch_lookup_candidates(
         if let Some(fields) = &spec.fields {
             value = apply_projection(&value, &Some(fields.clone()), &None)?;
         }
+        track_read_value(&value)?;
         out.push(value);
     }
     Ok(out)

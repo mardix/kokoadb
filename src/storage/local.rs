@@ -1,6 +1,6 @@
 //! Local filesystem storage engine with cached libSQL connections per database path.
 
-use std::{path::Path, sync::Arc};
+use std::{path::Path, sync::Arc, time::SystemTime};
 
 use chrono::{NaiveDateTime, Utc};
 use dashmap::DashMap;
@@ -12,6 +12,7 @@ use tokio::{
 };
 
 use crate::error::{AppError, AppResult};
+use crate::storage::access::{DbAccess, DbConnection, enable_wal, passive_checkpoint, prepare_replace, wal_path};
 use crate::storage::auto_index::{AutoIndexDbReport, run_auto_index_for_conn};
 use crate::storage::backup::AutoBackupCycleReport;
 use crate::storage::db_path::resolve_db_file;
@@ -22,19 +23,25 @@ use crate::storage::schema::init_schema_with_retry;
 pub struct LocalEngine {
     base_path: Arc<String>,
     fts_default_enabled: bool,
+    sqlite_wal_enabled: bool,
+    pub(super) access: DbAccess,
     max_active_dbs: usize,
     conns: Arc<DashMap<String, Connection>>,
     last_accessed: Arc<DashMap<String, u64>>,
     init_locks: Arc<DashMap<String, Arc<Mutex<()>>>>,
     backup_last_runs: Arc<DashMap<String, u64>>,
-    backup_last_mtime: Arc<DashMap<String, u64>>,
+    backup_last_mtime: Arc<DashMap<String, BackupStamp>>,
 }
 
+type BackupStamp = [Option<(SystemTime, u64)>; 2];
+
 impl LocalEngine {
-    pub fn new(base_path: String, fts_default_enabled: bool, max_active_dbs: usize) -> Self {
+    pub fn new(base_path: String, fts_default_enabled: bool, max_active_dbs: usize, sqlite_wal_enabled: bool) -> Self {
         Self {
             base_path: Arc::new(base_path),
             fts_default_enabled,
+            sqlite_wal_enabled,
+            access: DbAccess::default(),
             max_active_dbs: max_active_dbs.max(1),
             conns: Arc::new(DashMap::new()),
             last_accessed: Arc::new(DashMap::new()),
@@ -46,7 +53,13 @@ impl LocalEngine {
 }
 
 impl LocalEngine {
-    pub async fn get_conn(&self, db_path: &str, allow_create: bool) -> AppResult<Connection> {
+    pub async fn get_conn(&self, db_path: &str, allow_create: bool) -> AppResult<DbConnection> {
+        let (key, _) = resolve_db_file(self.base_path.as_str(), db_path)?;
+        let lease = self.access.share(&key)?;
+        Ok(DbConnection::new(self.open_conn(&key, allow_create).await?, lease))
+    }
+
+    pub(super) async fn open_conn(&self, db_path: &str, allow_create: bool) -> AppResult<Connection> {
         let (cache_key, file_path) = resolve_db_file(self.base_path.as_str(), db_path)?;
 
         // DashMap keeps hot connections available with very low lookup overhead.
@@ -95,10 +108,19 @@ impl LocalEngine {
             .map_err(|e| AppError::Internal(format!("connect db failed: {e}")))?;
 
         init_schema_with_retry(&conn, !exists && self.fts_default_enabled).await?;
+        if self.sqlite_wal_enabled {
+            enable_wal(&conn).await?;
+        }
 
         self.touch(&cache_key);
         self.conns.insert(cache_key, conn.clone());
         Ok(conn)
+    }
+
+    fn cached_conn(&self, key: &str) -> Option<DbConnection> {
+        let lease = self.access.share(key).ok()?;
+        let conn = self.conns.get(key)?.value().clone();
+        Some(DbConnection::new(conn, lease))
     }
 
     pub async fn db_exists(&self, db_path: &str) -> AppResult<bool> {
@@ -115,16 +137,12 @@ impl LocalEngine {
         max_concurrency: usize,
     ) -> AppResult<ReaperStats> {
         let mut total = ReaperStats::default();
-        let conns: Vec<Connection> = self
-            .conns
-            .iter()
-            .map(|entry| entry.value().clone())
-            .collect();
+        let paths = self.loaded_db_paths();
 
-        for chunk in conns.chunks(max_concurrency.max(1)) {
+        for chunk in paths.chunks(max_concurrency.max(1)) {
             let mut jobs = JoinSet::new();
-            for conn in chunk {
-                let conn = conn.clone();
+            for key in chunk {
+                let Some(conn) = self.cached_conn(key) else { continue };
                 jobs.spawn(async move {
                     reap_conn(&conn, __kdb_archive_ttl_secs, metric_rollups).await
                 });
@@ -140,7 +158,8 @@ impl LocalEngine {
     }
 
     pub async fn clone_db(&self, from_db_path: &str, to_db_path: &str) -> AppResult<()> {
-        let (_, to_file) = resolve_db_file(self.base_path.as_str(), to_db_path)?;
+        let (target, to_file) = resolve_db_file(self.base_path.as_str(), to_db_path)?;
+        let _target = self.access.exclusive(&target)?;
         let to_exists = tokio::fs::try_exists(&to_file)
             .await
             .map_err(|e| AppError::Internal(format!("failed to check target db path: {e}")))?;
@@ -163,6 +182,13 @@ impl LocalEngine {
     }
 
     pub async fn backup_db(&self, db_path: &str, backup_target: &str) -> AppResult<String> {
+        let conn = self.get_conn(db_path, false).await?;
+        self.backup_db_with_conn(db_path, backup_target, &conn).await
+    }
+
+    pub(super) async fn backup_db_with_conn(
+        &self, db_path: &str, backup_target: &str, conn: &Connection
+    ) -> AppResult<String> {
         if backup_target.starts_with("s3://") {
             return Err(AppError::BadRequest(
                 "s3:// backup target is not supported in local mode".to_string(),
@@ -183,8 +209,7 @@ impl LocalEngine {
                 .await
                 .map_err(|e| AppError::Internal(format!("failed to create backup dir: {e}")))?;
         }
-        let conn = self.get_conn(db_path, false).await?;
-        let bytes = dump_db_to_temp_bytes(self.base_path.as_str(), db_path, &conn).await?;
+        let bytes = dump_db_to_temp_bytes(self.base_path.as_str(), db_path, conn).await?;
         let out = if should_compress_target(&target_file, generated) {
             zstd::stream::encode_all(std::io::Cursor::new(bytes), 6)
                 .map_err(|e| AppError::Internal(format!("backup zstd compress failed: {e}")))?
@@ -224,22 +249,17 @@ impl LocalEngine {
         let bytes = maybe_decompress_backup(&source, raw)?;
 
         let (cache_key, target_file) = resolve_db_file(self.base_path.as_str(), db_path)?;
-        if let Some((_k, conn)) = self.conns.remove(&cache_key) {
-            let _ = conn.execute_batch("PRAGMA wal_checkpoint(FULL);").await;
-        }
+        let _exclusive = self.access.exclusive(&cache_key)?;
+        prepare_replace(&target_file, self.conns.get(&cache_key).map(|c| c.value().clone())).await?;
+        self.conns.remove(&cache_key);
         if let Some(parent) = target_file.parent() {
             tokio::fs::create_dir_all(parent)
                 .await
                 .map_err(|e| AppError::Internal(format!("failed to create db path: {e}")))?;
         }
-        tokio::fs::write(&target_file, bytes)
-            .await
-            .map_err(|e| AppError::Internal(format!("failed to write restored db: {e}")))?;
-        let wal = std::path::PathBuf::from(format!("{}-wal", target_file.display()));
-        let shm = std::path::PathBuf::from(format!("{}-shm", target_file.display()));
-        remove_if_exists(&wal).await?;
-        remove_if_exists(&shm).await?;
-        let _ = self.get_conn(db_path, false).await?;
+        super::access::install_backup(&target_file, &bytes).await?;
+        self.backup_last_mtime.remove(&cache_key);
+        let _ = self.open_conn(db_path, false).await?;
         Ok(true)
     }
 
@@ -249,7 +269,7 @@ impl LocalEngine {
         ))
     }
 
-    pub async fn delete_db(&self, db_path: &str) -> AppResult<(bool, usize)> {
+    pub(super) async fn delete_db_quiesced(&self, db_path: &str) -> AppResult<(bool, usize)> {
         let (cache_key, file_path) = resolve_db_file(self.base_path.as_str(), db_path)?;
         let exists = tokio::fs::try_exists(&file_path)
             .await
@@ -258,25 +278,15 @@ impl LocalEngine {
             return Err(AppError::NotFound(format!("db_path not found: {db_path}")));
         }
 
-        if let Some((_key, conn)) = self.conns.remove(&cache_key) {
-            let _ = conn.execute_batch("PRAGMA wal_checkpoint(FULL);").await;
-        }
+        prepare_replace(&file_path, self.conns.get(&cache_key).map(|c| c.value().clone())).await?;
+        self.conns.remove(&cache_key);
         self.last_accessed.remove(&cache_key);
         self.init_locks.remove(&cache_key);
         self.backup_last_runs.remove(&cache_key);
         self.backup_last_mtime.remove(&cache_key);
 
-        remove_if_exists(&file_path).await?;
-        remove_if_exists(&std::path::PathBuf::from(format!(
-            "{}-wal",
-            file_path.display()
-        )))
-        .await?;
-        remove_if_exists(&std::path::PathBuf::from(format!(
-            "{}-shm",
-            file_path.display()
-        )))
-        .await?;
+        super::access::remove_sidecars(&file_path)?;
+        super::access::remove_db_file(&file_path)?;
         Ok((true, 0))
     }
 
@@ -298,8 +308,12 @@ impl LocalEngine {
             })
             .collect::<Vec<_>>();
         for key in candidates {
+            let Ok(_exclusive) = self.access.exclusive(&key) else { continue };
+            if self.last_accessed.get(&key).is_some_and(|seen| *seen > threshold) {
+                continue;
+            }
             if let Some((_k, conn)) = self.conns.remove(&key) {
-                let _ = conn.execute_batch("PRAGMA wal_checkpoint(FULL);").await;
+                passive_checkpoint(&conn).await;
                 closed += 1;
             }
             self.last_accessed.remove(&key);
@@ -386,13 +400,10 @@ impl LocalEngine {
         max_indexes_per_db: usize,
         max_new_per_run: usize,
     ) -> AppResult<Vec<AutoIndexDbReport>> {
-        let conns: Vec<(String, Connection)> = self
-            .conns
-            .iter()
-            .map(|entry| (entry.key().clone(), entry.value().clone()))
-            .collect();
         let mut out = Vec::new();
-        for (db_path, conn) in conns {
+        for db_path in self.loaded_db_paths() {
+            let Some(conn) = self.cached_conn(&db_path) else { continue };
+            self.access.flush_heatmap(&db_path, &conn).await;
             out.push(
                 run_auto_index_for_conn(
                     &conn,
@@ -428,29 +439,18 @@ impl LocalEngine {
             return Ok(());
         }
 
-        let victim = self
-            .last_accessed
-            .iter()
-            .filter_map(|entry| {
-                let key = entry.key().clone();
-                if key == opening || !self.conns.contains_key(&key) {
-                    return None;
-                }
-                Some((key, *entry.value()))
-            })
-            .min_by_key(|(_, ts)| *ts)
-            .map(|(key, _)| key)
-            .or_else(|| {
-                self.conns.iter().find_map(|entry| {
-                    (entry.key().as_str() != opening).then(|| entry.key().clone())
-                })
-            });
-
-        if let Some(victim) = victim {
+        let mut candidates = self.conns.iter()
+            .filter(|entry| entry.key() != opening)
+            .map(|entry| (entry.key().clone(), self.last_accessed.get(entry.key()).map_or(0, |ts| *ts)))
+            .collect::<Vec<_>>();
+        candidates.sort_unstable_by_key(|(_, ts)| *ts);
+        for (victim, _) in candidates {
+            let Ok(_exclusive) = self.access.exclusive(&victim) else { continue };
             if let Some((_k, conn)) = self.conns.remove(&victim) {
-                let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);").await;
+                passive_checkpoint(&conn).await;
+                self.last_accessed.remove(&victim);
+                break;
             }
-            self.last_accessed.remove(&victim);
         }
 
         if self.conns.len() >= self.max_active_dbs {
@@ -499,11 +499,11 @@ impl LocalEngine {
         let mut jobs = JoinSet::new();
 
         for db_path in dbs {
-            let mtime = self.db_mtime_secs(&db_path).await.unwrap_or(0);
+            let stamp = self.backup_stamp(&db_path).await;
             let changed = self
                 .backup_last_mtime
                 .get(&db_path)
-                .map(|v| *v != mtime)
+                .map(|v| *v != stamp)
                 .unwrap_or(true);
             let stale = if max_staleness_secs == 0 {
                 false
@@ -535,17 +535,18 @@ impl LocalEngine {
                     .acquire_owned()
                     .await
                     .map_err(|_| AppError::Internal("auto backup semaphore closed".to_string()))?;
+                // Sample before the backup so concurrent commits are detected on the next cycle.
+                let stamp = engine.backup_stamp(&db).await;
                 let backup_path = engine.backup_db(&db, &target).await?;
-                Ok::<(String, String), AppError>((db, backup_path))
+                Ok::<_, AppError>((db, backup_path, stamp))
             });
         }
 
         while let Some(job) = jobs.join_next().await {
             match job {
-                Ok(Ok((db, backup_path))) => {
+                Ok(Ok((db, backup_path, stamp))) => {
                     self.backup_last_runs.insert(db.clone(), now);
-                    let mtime = self.db_mtime_secs(&db).await.unwrap_or(0);
-                    self.backup_last_mtime.insert(db.clone(), mtime);
+                    self.backup_last_mtime.insert(db.clone(), stamp);
                     if let Err(err) = self
                         .apply_backup_retention_local(
                             backup_target,
@@ -581,19 +582,15 @@ impl LocalEngine {
         Ok(report)
     }
 
-    async fn db_mtime_secs(&self, db_path: &str) -> AppResult<u64> {
-        let (_, file_path) = resolve_db_file(self.base_path.as_str(), db_path)?;
-        let meta = tokio::fs::metadata(file_path)
-            .await
-            .map_err(|e| AppError::Internal(format!("failed to stat db for backup: {e}")))?;
-        let modified = meta
-            .modified()
-            .map_err(|e| AppError::Internal(format!("failed to read db mtime: {e}")))?;
-        let ts = modified
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        Ok(ts)
+    async fn backup_stamp(&self, db_path: &str) -> BackupStamp {
+        async fn stamp(path: &Path) -> Option<(SystemTime, u64)> {
+            let meta = tokio::fs::metadata(path).await.ok()?;
+            Some((meta.modified().ok()?, meta.len()))
+        }
+        let Ok((_, file)) = resolve_db_file(self.base_path.as_str(), db_path) else {
+            return [None, None];
+        };
+        [stamp(&file).await, stamp(&wal_path(&file)).await]
     }
 
     async fn list_local_db_paths(&self) -> AppResult<Vec<String>> {

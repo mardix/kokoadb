@@ -5351,6 +5351,7 @@ KDB fails at startup when `KOKOADB_AUTH_MODE` is invalid, or when `access_key` m
 |---|---|---|
 | `KOKOADB_STORAGE_MODE` | `local` | `local` or `s3`. |
 | `KOKOADB_DATA_DIR` | `./data` | Local durable root, or the S3-mode working-file root. Docker uses `/data`. |
+| `KOKOADB_SQLITE_WAL_ENABLED` | `true` in local mode; `false` in S3 mode | Enables SQLite WAL on the working file and isolates gateway reads. Leave blank for the storage mode default. This is separate from S3 replication. |
 | `KOKOADB_S3_BUCKET` | empty | Required in `s3` mode. |
 | `KOKOADB_S3_PREFIX` | `data/kokoadb/data` | Base object prefix for database artifacts. |
 | `KOKOADB_S3_REGION` | `us-east-1` | S3 region. |
@@ -5446,6 +5447,18 @@ Import, export, backup, FTS, and admin job workers run automatically with bounde
 |---|---|---|
 | `local` | Filesystem `.db` files under `KOKOADB_DATA_DIR` | You control the disk and it survives restarts. |
 | `s3` | Object store with WAL, manifest, and snapshots in a single remote tier | The container filesystem is ephemeral, or you need remote durability and restore. |
+
+### SQLite WAL and read isolation
+
+With SQLite WAL enabled, gateway document queries (including FTS and lookups), aggregations, and read-only SQL use an on-demand, read-only connection. A request reads one committed SQLite snapshot; exact document ID queries still check accepted pending writes unless `force_db=true`. The existing write coordinator and acknowledgement modes are unchanged. WAL lets a reader overlap a committed write, but SQLite still has one writer per database. A busy database can use both of its reader slots, so additional reads to that database may wait; they do not occupy the other databases' slots while waiting.
+
+- The gateway admits up to two readers per database and eight per instance. A reader closes at the end of the request and targets a 2 MiB SQLite page cache; this is not a process memory limit. The optional PostgreSQL-wire listener has a separate concurrency limit.
+- `KOKOADB_OPERATION_TIMEOUT_MS` includes waiting for a slot. KDB interrupts expired reads and keeps the slot until the worker exits. Gateway reads reject results over 8 MiB and cap tracked intermediate rows and lookup data. Narrow the filter, field selection, or page size instead of using a single large response.
+- `system_memory` reports reader capacity, active slots, queued readers, and timeouts under `memory_breakdown.http_readers`.
+- Backups use SQLite's logical snapshot, so they include commits not yet checkpointed into the main file. Restore, offload, and archive-and-delete return a conflict when active handles or queued writes make file replacement unsafe. Background refresh and eviction skip busy databases and can retry later.
+- Keep the database and its `-wal`/`-shm` files together; do not copy or delete the sidecars manually. WAL consumes space on the working filesystem and can grow while a read pins an older snapshot. A `tmpfs` data directory uses memory for those files.
+- Setting `KOKOADB_SQLITE_WAL_ENABLED=false` disables the isolated gateway reader path and stops KDB from selecting WAL mode. It does not rewrite the persistent journal mode of an existing file. To return an existing SQLite file to rollback journaling, stop KDB and run `PRAGMA journal_mode=DELETE` with SQLite before restarting.
+- S3 replication still uses its own manifest, segments, and snapshots. Enable SQLite WAL in S3 mode explicitly after validating your deployment. Neither mode makes it safe for multiple KDB processes to share the same local working directory.
 
 ### Docker
 

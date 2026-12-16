@@ -620,6 +620,7 @@ async fn system_memory(state: &AppState) -> AppResult<GatewayResponse> {
     let mem = memory_stats();
     let mut memory_breakdown = state.memory_breakdown();
     memory_breakdown["replication_backlog"] = json!(state.db_manager.replication_backlog().await);
+    memory_breakdown["http_readers"] = state.db_manager.http_reader_stats();
     Ok(GatewayResponse::ok(Some(json!({
         "process_memory": {
             "physical_bytes": mem.as_ref().map(|m| m.physical_mem),
@@ -2206,6 +2207,7 @@ async fn restore_backup(
         .get_conn_with_create(db_path, false)
         .await?;
     let backup_db_path = resolve_restore_backup_path(&conn, req.payload).await?;
+    drop(conn);
     let restored = state
         .db_manager
         .restore_from_backup(db_path, &backup_db_path)
@@ -2348,16 +2350,10 @@ async fn delete_db(
     let archive_timestamp = Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
     let backup_tag = format!("archive-{archive_timestamp}");
     let backup_target = archive_backup_db_path(state, db_path, &backup_tag);
-    let snapshot = if state.storage_mode_is_s3 {
-        Some(state.db_manager.sync_db(db_path).await?)
-    } else {
-        None
-    };
-    let backup_path = state
+    let (snapshot, backup_path, deleted) = state
         .db_manager
-        .backup_db_with_result(db_path, &backup_target)
+        .archive_and_delete_db(db_path, &backup_target)
         .await?;
-    let deleted = state.db_manager.delete_db(db_path).await?;
 
     state.clear_db_runtime_state(db_path);
     if let Some(catalog) = state.system_catalog.as_ref() {
