@@ -23,6 +23,7 @@ use crate::storage::system_catalog::SystemCatalog;
 
 #[derive(Clone)]
 pub struct AppState {
+    pub stream_policy: crate::storage::streams::StreamPolicy,
     pub db_manager: Arc<MultiDbManager>,
     pub base_path: String,
     pub sql_connection: Option<crate::sql_wire::SqlConnectionInfo>,
@@ -279,6 +280,7 @@ impl AppState {
             .build();
         Self {
             db_manager: Arc::new(manager),
+            stream_policy: Default::default(),
             base_path,
             sql_connection: None,
             admin_ui_enabled,

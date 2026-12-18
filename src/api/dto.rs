@@ -47,10 +47,17 @@ pub struct OperationPayload {
     pub label: Option<String>,
     #[serde(rename = "type")]
     pub catalog_type: Option<String>,
+    pub stream: Option<String>,
+    pub items: Option<Vec<Value>>,
+    pub seq: Option<i64>,
+    pub before: Option<i64>,
+    pub after: Option<i64>,
+    pub prefix: Option<String>,
     pub name: Option<String>,
     pub value: Option<String>,
     pub event: Option<String>,
     pub events: Option<Vec<Value>>,
+    pub tenant_id: Option<String>,
     pub user_id: Option<Value>,
     #[serde(rename = "_user_id")]
     pub document_user_id: Option<String>,

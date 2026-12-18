@@ -132,6 +132,7 @@ async fn main() {
         system_catalog,
         cfg.identity_create_max_batch,
     );
+    app_state.stream_policy = crate::config::stream_policy_from_env();
     let reaper_manager = app_state.db_manager.clone();
     let reaper_state = app_state.clone();
     let reaper_interval_secs = cfg.reaper.interval_secs.max(1);
@@ -227,6 +228,7 @@ async fn main() {
         let running = Arc::new(AtomicBool::new(false));
         let mut error_streak = 0u32;
         let mut last_temp_cleanup_at = unix_now_secs();
+        let mut stream_scan_cursor = String::new();
         loop {
             tokio::time::sleep(next_worker_sleep(reaper_interval_secs, error_streak)).await;
             if running.swap(true, Ordering::SeqCst) {
@@ -253,6 +255,9 @@ async fn main() {
                 }
                 Ok(_) => {}
                 Err(err) => system_log::error(reaper_state.system_catalog.as_ref(), "document_lifecycle.failed", None, err).await,
+            }
+            if let Err(err) = crate::service::dispatcher::compact_streams_tick(&reaper_state, &mut stream_scan_cursor).await {
+                system_log::error(reaper_state.system_catalog.as_ref(), "stream_compaction.scan_failed", None, err).await;
             }
             if unix_now_secs().saturating_sub(last_temp_cleanup_at) >= temp_cleanup_interval_secs {
                 match reaper_manager

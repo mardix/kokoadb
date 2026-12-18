@@ -10,4 +10,5 @@ pub mod metric_rollups;
 pub mod reaper;
 pub mod s3_wal;
 pub mod schema;
+pub(crate) mod streams;
 pub mod system_catalog;

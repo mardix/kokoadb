@@ -1281,7 +1281,7 @@ impl S3WalEngine {
         has_queued_replication_rows(&conn).await
     }
 
-    async fn list_local_db_paths(&self) -> AppResult<Vec<String>> {
+    pub(super) async fn list_local_db_paths(&self) -> AppResult<Vec<String>> {
         let root = std::path::PathBuf::from(self.base_path.as_str());
         let root_exists = tokio::fs::try_exists(&root)
             .await

@@ -555,6 +555,15 @@ fn env_usize(name: &str) -> Option<usize> {
     env_value(name).and_then(|v| v.parse().ok())
 }
 
+pub(crate) fn stream_policy_from_env() -> crate::storage::streams::StreamPolicy {
+    let defaults = crate::storage::streams::StreamPolicy::default();
+    crate::storage::streams::StreamPolicy {
+        hot_messages: env_u64("KOKOADB_STREAM_HOT_MESSAGES").unwrap_or(defaults.hot_messages as u64).min(1_000_000) as i64,
+        idle_secs: env_u64("KOKOADB_STREAM_COMPACT_AFTER_IDLE_SECS").unwrap_or(defaults.idle_secs as u64).clamp(1, 31_536_000) as i64,
+        chunk_bytes: env_usize("KOKOADB_STREAM_CHUNK_MAX_BYTES").unwrap_or(defaults.chunk_bytes).clamp(4096, crate::storage::streams::MAX_CHUNK_BYTES),
+    }
+}
+
 pub(crate) fn env_value(name: &str) -> Option<String> {
     std::env::var(name).ok()
 }

@@ -542,7 +542,7 @@ fn cache_key_for_read(
 }
 
 fn is_write_operation(operation: &str) -> bool {
-    !matches!(
+    !is_stream_read(operation) && !matches!(
         operation,
         "load_db"
             | "db_exists"

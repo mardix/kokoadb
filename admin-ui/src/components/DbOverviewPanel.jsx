@@ -24,6 +24,7 @@ export function DbOverviewPanel({ db, dbInfo, namespaces, stats, dataCount, onOp
     ['metrics', 'metrics', 'Metrics', 'Ingest metric events and query time-based aggregates.', [
       ['Events', countLabel(dataCount?.metrics?.events)]
     ]],
+    ['streams', 'stream', 'Streams', 'Browse chat and activity timelines, including compacted history.', []],
     ['sqlite', 'sql', 'SQLiteDB', 'Browse tables, inspect schemas, and execute SQL.', [
       ['Tables', countLabel(dataCount?.tables?.count)], ['Rows', countLabel(dataCount?.tables?.total_rows)]
     ]]

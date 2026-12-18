@@ -102,8 +102,17 @@ async fn dispatch_inner(
     if req.operation == "system_memory" || req.operation == "get_system_stats" {
         return heap_future(system_memory(state)).await;
     }
-    if req.operation == "__run_document_transitions" && !from_write_worker {
+    if matches!(req.operation.as_str(), "__run_document_transitions" | "__compact_streams") && !from_write_worker {
         return Err(AppError::BadRequest("unknown operation".to_string()));
+    }
+    if req.operation == "__compact_streams" {
+        return heap_future(compact_streams(state, db_path)).await;
+    }
+    if is_stream_write(&req.operation) {
+        if req.payload.commit == Some(false) {
+            return Err(AppError::BadRequest("stream writes require commit=true".into()));
+        }
+        req.payload.commit = Some(true);
     }
     if req.payload.lifecycle.is_some()
         && !matches!(req.operation.as_str(), "insert" | "update" | "upsert")
@@ -262,6 +271,10 @@ async fn dispatch_inner(
     let writer;
     let conn = match reader {
         Some(reader) => reader,
+        None if is_stream_write(&req.operation) => {
+            writer = heap_future(state.db_manager.open_stream_writer(db_path, true)).await?;
+            &*writer
+        }
         None => {
             writer = heap_future(state.db_manager.get_conn_with_create(db_path, allow_create)).await?;
             &*writer
@@ -334,6 +347,9 @@ async fn dispatch_inner(
         "metrics_ingest" => heap_future(metrics_ingest(state, db_path, &conn, req)).await,
         "metrics_query" => heap_future(metrics_query(state, db_path, &conn, req)).await,
         "metrics_catalog" => heap_future(metrics_catalog(&conn, req)).await,
+        op if is_stream_write(op) || is_stream_read(op) => {
+            heap_future(run_stream_operation(state, db_path, conn, req)).await
+        }
         "user_create" => heap_future(user_create(state, &conn, req)).await,
         "user_get" => heap_future(user_get(&conn, req)).await,
         "user_query" => heap_future(user_query(&conn, req)).await,
@@ -401,3 +417,4 @@ include!("dispatcher/query_support.rs");
 include!("dispatcher/lookup_support.rs");
 include!("dispatcher/runtime_support.rs");
 include!("dispatcher/http_reads.rs");
+include!("dispatcher/stream_ops.rs");

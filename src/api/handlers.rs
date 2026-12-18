@@ -396,22 +396,52 @@ fn slugify_docs_heading(title: &str, fallback: &str) -> String {
 }
 
 fn render_docs_toc(headings: &[DocsHeading]) -> String {
-    let mut toc = String::from("<ul class=\"toc-list\">");
-    for heading in headings.iter().filter(|heading| {
-        matches!(
-            heading.level,
-            HeadingLevel::H2 | HeadingLevel::H3 | HeadingLevel::H4
-        )
-    }) {
+    let headings = headings
+        .iter()
+        .filter(|heading| {
+            matches!(
+                heading.level,
+                HeadingLevel::H2 | HeadingLevel::H3 | HeadingLevel::H4 | HeadingLevel::H5
+            )
+        })
+        .collect::<Vec<_>>();
+    let mut toc = String::new();
+    let mut cursor = 0;
+    render_docs_toc_level(&mut toc, &headings, &mut cursor, HeadingLevel::H1);
+    toc
+}
+
+fn render_docs_toc_level(
+    toc: &mut String,
+    headings: &[&DocsHeading],
+    cursor: &mut usize,
+    parent_level: HeadingLevel,
+) {
+    toc.push_str("<ul class=\"toc-list\">");
+    while let Some(heading) = headings.get(*cursor) {
         let level = heading.level as u8;
-        toc.push_str(&format!(
-            "<li class=\"toc-level-{level}\"><a href=\"#{}\">{}</a></li>",
+        if level <= parent_level as u8 {
+            break;
+        }
+        *cursor += 1;
+        let link = format!(
+            "<a href=\"#{}\">{}</a>",
             escape_docs_html(&heading.id),
             escape_docs_html(&heading.title)
-        ));
+        );
+        toc.push_str(&format!("<li class=\"toc-level-{level}\">"));
+        if headings.get(*cursor).is_some_and(|next| next.level as u8 > level) {
+            toc.push_str("<details><summary>");
+            toc.push_str(&link);
+            toc.push_str("</summary>");
+            render_docs_toc_level(toc, headings, cursor, heading.level);
+            toc.push_str("</details>");
+        } else {
+            toc.push_str(&link);
+        }
+        toc.push_str("</li>");
     }
     toc.push_str("</ul>");
-    toc
 }
 
 fn escape_docs_html(value: &str) -> String {
@@ -432,13 +462,14 @@ pub async fn docs(State(state): State<AppState>) -> AppResult<Html<String>> {
     })?;
     let (body, toc) = render_docs_markdown(&md);
     let version = env!("CARGO_PKG_VERSION");
+    let toc_script = include_str!("docs_toc.js");
     let page = format!(
-        r#"<!doctype html>
+        r##"<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Kokoadb {version} Documentation</title>
+  <title>KDB {version} Documentation</title>
   <style>
     * {{
       box-sizing: border-box;
@@ -446,6 +477,10 @@ pub async fn docs(State(state): State<AppState>) -> AppResult<Html<String>> {
 
     html {{
       scroll-behavior: smooth;
+    }}
+
+    @media (prefers-reduced-motion: reduce) {{
+      html {{ scroll-behavior: auto; }}
     }}
 
     body {{
@@ -522,6 +557,52 @@ pub async fn docs(State(state): State<AppState>) -> AppResult<Html<String>> {
       scrollbar-width: thin;
     }}
 
+    .docs-back-to-top {{
+      align-self: flex-start;
+      flex-shrink: 0;
+      margin: auto 0.75rem 0.75rem;
+      border: 1px solid #cbd5e1;
+      border-radius: 6px;
+      background: #fff;
+      padding: 0.35rem 0.65rem;
+      font-size: 0.78rem;
+      font-weight: 600;
+    }}
+
+    .docs-search {{
+      margin-top: 0.8rem;
+    }}
+
+    .docs-search label {{
+      display: block;
+      margin-bottom: 0.25rem;
+      color: #334155;
+      font-size: 0.75rem;
+      font-weight: 600;
+    }}
+
+    .docs-search input {{
+      width: 100%;
+      padding: 0.45rem 0.55rem;
+      border: 1px solid #cbd5e1;
+      border-radius: 6px;
+      background: #fff;
+      color: #0f172a;
+      font: inherit;
+      font-size: 0.8rem;
+    }}
+
+    .docs-search input:focus-visible, .toc-list :focus-visible, .docs-back-to-top:focus-visible {{
+      outline: 2px solid #0369a1;
+      outline-offset: 1px;
+    }}
+
+    .docs-search-empty {{
+      margin: 0.4rem 0.5rem;
+      color: #475569;
+      font-size: 0.8rem;
+    }}
+
     .toc-list {{
       margin: 0;
       padding: 0;
@@ -532,6 +613,35 @@ pub async fn docs(State(state): State<AppState>) -> AppResult<Html<String>> {
       margin: 0;
     }}
 
+    .toc-list .toc-list {{
+      margin: 0.15rem 0 0.3rem 0.7rem;
+      padding-left: 0.5rem;
+      border-left: 1px solid #e2e8f0;
+    }}
+
+    .toc-list summary {{
+      display: flex;
+      align-items: center;
+      cursor: pointer;
+      border-radius: 6px;
+      list-style: none;
+    }}
+
+    .toc-list summary::-webkit-details-marker {{ display: none; }}
+
+    .toc-list summary::before {{
+      content: "";
+      width: 0.38rem;
+      height: 0.38rem;
+      margin-left: 0.5rem;
+      flex-shrink: 0;
+      border: solid #64748b;
+      border-width: 0 1.5px 1.5px 0;
+      transform: rotate(-45deg);
+    }}
+
+    .toc-list details[open] > summary::before {{ transform: rotate(45deg); }}
+
     .toc-list a {{
       display: block;
       border-radius: 6px;
@@ -540,27 +650,26 @@ pub async fn docs(State(state): State<AppState>) -> AppResult<Html<String>> {
       font-size: 0.78rem;
       line-height: 1.35;
       text-decoration: none;
+      overflow-wrap: anywhere;
     }}
 
-    .toc-list a:hover {{
+    .toc-list summary > a {{ flex: 1; }}
+    .toc-list summary:hover, .toc-list a:hover, .toc-list a[aria-current="location"] {{
       background: #f0f9ff;
       color: #075985;
       text-decoration: none;
     }}
 
-    .toc-level-2 a {{
-      margin-top: 0.35rem;
+    .toc-level-2 > a, .toc-level-2 > details > summary > a {{
       color: #0f172a;
       font-weight: 700;
     }}
 
-    .toc-level-3 a {{
-      padding-left: 1rem;
+    .toc-level-3 > a, .toc-level-3 > details > summary > a {{
       font-weight: 600;
     }}
 
-    .toc-level-4 a {{
-      padding-left: 1.6rem;
+    .toc-level-4 > a {{
       color: #64748b;
     }}
 
@@ -577,14 +686,23 @@ pub async fn docs(State(state): State<AppState>) -> AppResult<Html<String>> {
     @media (max-width: 900px) {{
       .docs-layout {{
         display: block;
+        padding-bottom: 2.75rem;
       }}
 
       .docs-sidebar {{
         position: relative;
         top: auto;
         height: auto;
-        max-height: 340px;
+        max-height: min(420px, 65vh);
         margin-bottom: 0.75rem;
+      }}
+
+      .docs-back-to-top {{
+        position: fixed;
+        right: 0.75rem;
+        bottom: 0.75rem;
+        z-index: 1;
+        margin: 0;
       }}
     }}
 
@@ -749,16 +867,24 @@ pub async fn docs(State(state): State<AppState>) -> AppResult<Html<String>> {
   <div class="docs-layout">
     <aside class="docs-sidebar">
       <div class="docs-sidebar-header">
-        <div class="docs-sidebar-title">Kokoadb Documentation</div>
+        <div class="docs-sidebar-title">KDB Documentation</div>
         <p class="docs-sidebar-subtitle">Contents</p>
         <span class="docs-version">Version {version}</span>
+        <div class="docs-search" hidden>
+          <label for="docs-search">Search contents</label>
+          <input id="docs-search" type="search" placeholder="Search headings and content..." autocomplete="off" />
+        </div>
       </div>
-      <nav class="docs-toc" aria-label="Documentation table of contents">{}</nav>
+      <nav class="docs-toc" aria-label="Documentation table of contents">{}
+        <p class="docs-search-empty" role="status" hidden>No matching sections.</p>
+      </nav>
+      <a class="docs-back-to-top" href="#">Back to top</a>
     </aside>
     <main>{}</main>
   </div>
+  <script>{toc_script}</script>
 </body>
-</html>"#,
+</html>"##,
         toc, body
     );
     Ok(Html(page))
@@ -844,6 +970,13 @@ pub async fn meta_operations(
     "aggregate":{{"writes":false,"required":["compute"],"optional":["namespace|scope=all","user_id(string|string[]|$eq|$ne|$in|$nin|$exists)","filter","include_archive","archive_only","cache"],"description":"Set-level compute metrics over matched documents"}},
     "query":{{"writes":false,"required":["namespace(string|string[], '*' allowed)"],"optional":["search","user_id(string|string[]|$eq|$ne|$in|$nin|$exists)","attach_users","attach_user_fields(default=id,first_name,last_name,profile_photo)","filter","sort(object|string)","limit","offset","page","per_page","compute","lookups(map)","lookup_depth_override","fields","exclude_fields","include_namespace(include_name)","include_metadata","include_archive","archive_only","explain","cache","force_db"],"description":"Query documents, or run live-document FTS when payload.search is present. Exact _id/_id.$in filters see pending accepted writes unless force_db=true. FTS defaults to _search_score ASC, _created_at DESC. _metadata is omitted unless include_metadata=true"}},
     "multi_query":{{"writes":false,"required":["operations(array with alias+namespace(string|string[])+payload)"],"optional":["on_error(fail|continue, default=fail)"],"description":"Execute multiple independent document queries sequentially on one database and one connection. Each child uses the normal query engine, cache, projection, lookup, FTS, attachments, and pagination behavior"}},
+    "stream_append":{{"writes":true,"required":["stream","items(nonempty array of objects)"],"optional":["type(required on first append)","tenant_id(on first append)","user_id(on first append)","metadata(on first append)","commit(true only)"],"description":"Atomically append messages to a named stream and assign permanent sequence numbers. The database must already exist."}},
+    "stream_read":{{"writes":false,"required":["stream"],"optional":["before(exclusive)","after(exclusive)","limit"],"description":"Read recent and compacted messages in one timeline, with stream-wide counters."}},
+    "stream_delete":{{"writes":true,"required":["stream","seq"],"optional":["commit(true only)"],"description":"Delete one message from either recent rows or a compacted chunk."}},
+    "stream_drop":{{"writes":true,"required":["stream"],"optional":["commit(true only)"],"description":"Delete a stream and all its messages."}},
+    "stream_update_metadata":{{"writes":true,"required":["stream","metadata(object)"],"optional":["commit(true only)"],"description":"Replace the stream metadata without changing its type or messages."}},
+    "stream_list":{{"writes":false,"required":[],"optional":["prefix","type","filter","limit","offset"],"description":"List stream metadata and maintained message counters without reading message bodies."}},
+    "stream_aggregate":{{"writes":false,"required":[],"optional":["prefix","type","filter","compute","group_by(type)","limit(with group_by)","offset(with group_by)"],"description":"Count streams and sum maintained counters, optionally grouped by type."}},
     "metrics_ingest":{{"writes":true,"required":["events(array<object>)"],"optional":["commit(default=false)"],"description":"Append metric events. events[] requires event; ts defaults to server UTC now; value defaults to 1; dimensions/metadata must be objects when provided"}},
     "metrics_query":{{"writes":false,"required":["event|events","range|start+end","metrics"],"optional":["alias","label","interval","bucket_label","filter","group_by","sort","limit","offset","batch"],"description":"Aggregate metric events into named result sets with groups and metrics labels"}},
     "metrics_catalog":{{"writes":false,"required":[],"optional":["type(event|dimension)","name","value","limit","offset"],"description":"List discovered metrics catalog entries. Ingest registers event names and dimension paths as type/name/value rows"}},
@@ -894,7 +1027,7 @@ mod docs_tests {
     #[test]
     fn docs_renderer_builds_toc_and_heading_anchors() {
         let (body, toc) = render_docs_markdown(
-            "# Kokoadb\n\n## API Surface\n\n### `query` operation\n\n## API Surface\n",
+            "# KDB\n\n## API Surface\n\n### `query` operation\n\n## API Surface\n",
         );
 
         assert!(body.contains("<h2 id=\"api-surface\">API Surface</h2>"));
@@ -911,5 +1044,26 @@ mod docs_tests {
 
         assert!(toc.contains("Real section"));
         assert!(!toc.contains("Not a section"));
+    }
+
+    #[test]
+    fn docs_toc_nests_sections_and_starts_with_closed_branches() {
+        let (_, toc) = render_docs_markdown(
+            "## Documents\n\n### Query language\n\n#### Projection\n\n##### Fields\n\n### Lookup operators\n\n## Identity store\n",
+        );
+        assert_eq!(
+            toc,
+            concat!(
+                "<ul class=\"toc-list\"><li class=\"toc-level-2\"><details>",
+                "<summary><a href=\"#documents\">Documents</a></summary><ul class=\"toc-list\">",
+                "<li class=\"toc-level-3\"><details><summary><a href=\"#query-language\">Query language</a></summary>",
+                "<ul class=\"toc-list\"><li class=\"toc-level-4\"><details>",
+                "<summary><a href=\"#projection\">Projection</a></summary>",
+                "<ul class=\"toc-list\"><li class=\"toc-level-5\"><a href=\"#fields\">Fields</a></li></ul></details></li>",
+                "</ul></details></li>",
+                "<li class=\"toc-level-3\"><a href=\"#lookup-operators\">Lookup operators</a></li></ul></details></li>",
+                "<li class=\"toc-level-2\"><a href=\"#identity-store\">Identity store</a></li></ul>"
+            ),
+        );
     }
 }

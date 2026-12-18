@@ -10,6 +10,7 @@ const databaseSections = [
   { id: 'files', label: 'Files', icon: 'files', description: 'File metadata' },
   { id: 'sqlite', label: 'SQL', icon: 'sql', description: 'Tables and SQL' },
   { id: 'metrics', label: 'Metrics', icon: 'metrics', description: 'Metric events' },
+  { id: 'streams', label: 'Streams', icon: 'stream', description: 'Chats and activity timelines' },
   { id: 'query', label: 'Query', icon: 'query', description: 'Raw gateway requests' },
   { id: 'stats', label: 'Stats', icon: 'stats', description: 'Database activity' },
   { id: 'admin', label: 'Admin', icon: 'admin', description: 'Database operations' }

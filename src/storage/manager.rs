@@ -125,6 +125,39 @@ impl MultiDbManager {
         Ok(DbConnection::new(open_http_reader(&path).await?, lease))
     }
 
+    pub(crate) async fn open_stream_writer(&self, db: &str, initialize: bool) -> AppResult<DbConnection> {
+        let (key, path) = super::db_path::resolve_db_file(&self.data_dir, db)?;
+        let lease = self.access().share(&key)?;
+        if initialize {
+            self.get_conn_with_create(&key, false).await?;
+        }
+        // Use a separate handle so existing background connections cannot join this transaction.
+        let conn = libsql::Builder::new_local(path)
+            .flags(libsql::OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .build().await.and_then(|db| db.connect())
+            .map_err(|err| crate::error::AppError::Internal(format!("open stream writer: {err}")))?;
+        conn.busy_timeout(std::time::Duration::from_millis(1000))
+            .map_err(|err| crate::error::AppError::Internal(format!("set stream writer busy timeout: {err}")))?;
+        Ok(DbConnection::new(conn, lease))
+    }
+
+    pub(crate) async fn local_stream_candidates(&self) -> AppResult<Vec<String>> {
+        match &self.backend {
+            StorageBackend::Local(engine) => engine.list_local_db_paths().await,
+            StorageBackend::S3(engine) => engine.list_local_db_paths().await,
+        }
+    }
+
+    pub(crate) async fn streams_due(&self, db: &str, now: i64) -> AppResult<bool> {
+        let (key, path) = super::db_path::resolve_db_file(&self.data_dir, db)?;
+        let _lease = self.access().share(&key)?;
+        if !tokio::fs::try_exists(&path).await.unwrap_or(false) {
+            return Ok(false);
+        }
+        let conn = open_http_reader(&path).await?;
+        super::streams::due(&conn, now).await
+    }
+
     pub(crate) fn record_http_reader_timeout(&self) {
         self.access().record_reader_timeout();
     }

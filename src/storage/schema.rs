@@ -133,6 +133,46 @@ CREATE TABLE IF NOT EXISTS __kdb_metric_events (
     _size_bytes INTEGER
 ) STRICT;
 
+CREATE TABLE IF NOT EXISTS __kdb_streams (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    stream_key TEXT NOT NULL UNIQUE,
+    type TEXT NOT NULL,
+    tenant_id TEXT,
+    user_id TEXT,
+    metadata BLOB NOT NULL,
+    next_seq INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL,
+    last_append_at INTEGER NOT NULL,
+    compact_at INTEGER,
+    total_items INTEGER NOT NULL DEFAULT 0,
+    recent_items INTEGER NOT NULL DEFAULT 0,
+    chunks INTEGER NOT NULL DEFAULT 0,
+    CHECK (recent_items >= 0 AND total_items >= recent_items AND chunks >= 0)
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx__kdb_streams_due ON __kdb_streams(compact_at, id)
+    WHERE compact_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx__kdb_streams_type ON __kdb_streams(type, stream_key);
+
+CREATE TABLE IF NOT EXISTS __kdb_stream_messages (
+    stream_id INTEGER NOT NULL REFERENCES __kdb_streams(id) ON DELETE CASCADE,
+    seq INTEGER NOT NULL,
+    ts TEXT NOT NULL,
+    data BLOB NOT NULL,
+    PRIMARY KEY (stream_id, seq)
+) WITHOUT ROWID, STRICT;
+
+CREATE TABLE IF NOT EXISTS __kdb_stream_chunks (
+    stream_id INTEGER NOT NULL REFERENCES __kdb_streams(id) ON DELETE CASCADE,
+    first_seq INTEGER NOT NULL,
+    last_seq INTEGER NOT NULL,
+    message_count INTEGER NOT NULL,
+    raw_bytes INTEGER NOT NULL,
+    data BLOB NOT NULL,
+    PRIMARY KEY (stream_id, first_seq),
+    CHECK (last_seq >= first_seq AND message_count > 0 AND raw_bytes > 0)
+) WITHOUT ROWID, STRICT;
+CREATE INDEX IF NOT EXISTS idx__kdb_stream_chunks_end ON __kdb_stream_chunks(stream_id, last_seq);
+
 CREATE TABLE IF NOT EXISTS __kdb_metric_rollups (
     kind TEXT NOT NULL,
     bucket TEXT NOT NULL,
@@ -508,6 +548,72 @@ async fn ensure_document_metadata_schema(conn: &Connection) -> AppResult<()> {
     Ok(())
 }
 
+/// Adds stream scope columns to existing databases without modifying their messages.
+pub(super) async fn ensure_stream_scope_schema(conn: &Connection) -> AppResult<()> {
+    fn err(e: libsql::Error) -> AppError {
+        AppError::Internal(format!("stream scope schema update failed: {e}"))
+    }
+
+    let sql = "SELECT COUNT(*) FROM sqlite_schema WHERE type='index'
+               AND name IN ('idx__kdb_streams_tenant', 'idx__kdb_streams_user')";
+    let mut rows = conn.query(sql, ()).await.map_err(err)?;
+    let ready = match rows.next().await.map_err(err)? {
+        Some(row) => row.get::<i64>(0).map_err(err)? == 2,
+        None => false,
+    };
+    drop(rows);
+    if ready {
+        return Ok(());
+    }
+
+    let tx = conn
+        .transaction_with_behavior(libsql::TransactionBehavior::Immediate)
+        .await
+        .map_err(err)?;
+    let mut rows = tx
+        .query(
+            "SELECT name FROM pragma_table_info('__kdb_streams')
+             WHERE name IN ('tenant_id', 'user_id')",
+            (),
+        )
+        .await
+        .map_err(err)?;
+    let (mut tenant, mut user) = (false, false);
+    while let Some(row) = rows.next().await.map_err(err)? {
+        match row.get::<String>(0).map_err(err)?.as_str() {
+            "tenant_id" => tenant = true,
+            "user_id" => user = true,
+            _ => {}
+        }
+    }
+    drop(rows);
+    if !tenant {
+        tx.execute("ALTER TABLE __kdb_streams ADD COLUMN tenant_id TEXT", ())
+            .await
+            .map_err(err)?;
+    }
+    if !user {
+        tx.execute("ALTER TABLE __kdb_streams ADD COLUMN user_id TEXT", ())
+            .await
+            .map_err(err)?;
+    }
+    tx.execute(
+        "CREATE INDEX IF NOT EXISTS idx__kdb_streams_tenant
+         ON __kdb_streams(tenant_id, stream_key) WHERE tenant_id IS NOT NULL",
+        (),
+    )
+    .await
+    .map_err(err)?;
+    tx.execute(
+        "CREATE INDEX IF NOT EXISTS idx__kdb_streams_user
+         ON __kdb_streams(user_id, stream_key) WHERE user_id IS NOT NULL",
+        (),
+    )
+    .await
+    .map_err(err)?;
+    tx.commit().await.map_err(err)
+}
+
 /// Initializes schema and system metadata with retry/backoff for transient sqlite lock contention.
 pub async fn init_schema_with_retry(conn: &Connection, initialize_fts: bool) -> AppResult<()> {
     const MAX_ATTEMPTS: usize = 8;
@@ -524,6 +630,7 @@ pub async fn init_schema_with_retry(conn: &Connection, initialize_fts: bool) -> 
             Ok(_) => match async {
                 ensure_identity_schema(conn).await?;
                 ensure_document_metadata_schema(conn).await?;
+                ensure_stream_scope_schema(conn).await?;
                 ensure_system_meta(conn, initialize_fts).await
             }
             .await
@@ -562,6 +669,43 @@ mod tests {
     use super::*;
     use libsql::Builder;
     use uuid::Uuid;
+
+    #[tokio::test]
+    async fn stream_scope_schema_preserves_existing_streams() {
+        let db = Builder::new_local(":memory:").build().await.unwrap();
+        let conn = db.connect().unwrap();
+        init_schema_with_retry(&conn, false).await.unwrap();
+        conn.execute_batch(
+            r#"DROP INDEX idx__kdb_streams_tenant;
+             DROP INDEX idx__kdb_streams_user;
+             ALTER TABLE __kdb_streams DROP COLUMN tenant_id;
+             ALTER TABLE __kdb_streams DROP COLUMN user_id;
+             INSERT INTO __kdb_streams
+                 (stream_key, type, metadata, next_seq, created_at, last_append_at, total_items, recent_items)
+                 VALUES ('old', 'chat', jsonb('{}'), 2, 1, 1, 1, 1);
+             INSERT INTO __kdb_stream_messages (stream_id, seq, ts, data)
+                 VALUES (1, 1, '1970-01-01T00:00:01Z', jsonb('{"text":"preserved"}'));"#,
+        )
+        .await
+        .unwrap();
+        for _ in 0..2 {
+            init_schema_with_retry(&conn, false).await.unwrap();
+        }
+        let page = crate::storage::streams::execute(
+            &conn,
+            "stream_read",
+            crate::api::dto::OperationPayload {
+                stream: Some("old".into()),
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(page.get("tenant_id"), Some(&serde_json::Value::Null));
+        assert_eq!(page.get("user_id"), Some(&serde_json::Value::Null));
+        assert_eq!(page["items"][0]["data"]["text"], "preserved");
+    }
 
     #[tokio::test]
     async fn document_metadata_schema_migrates_existing_tables() {

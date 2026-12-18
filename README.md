@@ -2,16 +2,17 @@
 
 **KDB** is a fast and lightweight data platform built in Rust on LibSQL/SQLite. It runs locally, in Docker, or with S3-backed storage. Its primary interface is a single JSON-over-HTTP RPC endpoint, with an optional read-only listener for PostgreSQL-compatible SQL clients.
 
-One consistent JSON API, seven capabilities:
+One consistent JSON API, eight capabilities:
 
 | | |
 |---|---|
-| **Data** | Schemaless JSON in namespaces. Filters, joins, aggregation, projection, TTL, soft delete, and transactions. |
+| **DocumentDB** | Schemaless JSON in namespaces. Filters, joins, aggregation, projection, TTL, soft delete, and transactions. |
 | **Identity** | User records, provider links, statuses, and token hashes. Your app authenticates; KDB stores the state. |
 | **Files** | Metadata registry for objects stored elsewhere: ownership, location, hashes, expiry, deletion state. |
 | **Search** | Full-text search (FTS5) over live documents, with background indexing. |
 | **SQL** | Run parameterized SQLite queries and manage your own tables over HTTP, or browse and query them read-only from DBeaver and `psql` via the PostgreSQL wire protocol. |
 | **Metrics** | Event ingest with bucketed, grouped aggregation over rolling and calendar ranges. |
+| **Streams** | Durable chat and activity timelines with cursor pagination, lossless compaction, and stream-level stats. |
 | **Admin** | Backups, snapshots, S3 sync, JSONL import/export, background jobs, and a built-in Admin UI. |
 
 📖 **[Full documentation](DOCUMENTATION.md)** · also served at `/_/kdb/doc` on any running instance.
@@ -117,7 +118,9 @@ Full rules for namespace policy, validation, errors, pagination, and caching are
 
 ## Operations
 
-### Documents
+<a id="documents"></a>
+
+### DocumentDB
 
 | Operation | Description |
 |---|---|
@@ -144,6 +147,10 @@ Named, durable, one-time conditional mutations evaluated at a scheduled time.
 | `get_transition`, `list_transitions` | Inspect and paginate transition history. |
 | `cancel_transition` | Cancel one pending transition, retaining it as history. |
 | `retry_transition` | Reopen a failed transition. Failures do not retry automatically. |
+
+### Streams
+
+Append ordered messages with `stream_append`, read the full timeline with `stream_read`, or inspect typed streams and their counters with `stream_list` and `stream_aggregate`. Compaction keeps the original history available without changing cursors. See [Streams](DOCUMENTATION.md#streams) for the full API and compaction defaults.
 
 ### Import, export, and jobs
 

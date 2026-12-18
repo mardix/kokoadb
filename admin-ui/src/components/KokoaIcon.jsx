@@ -26,6 +26,7 @@ export function KokoaIcon({ name, className = 'h-4 w-4' }) {
     metrics: (
       <path d="M3 12h4l2.2-7 4.2 14 2.3-7H21" />
     ),
+    stream: <path d="M5 5v14m0-12h3m-3 5h3m-3 5h3M11 7h8m-8 5h5m-5 5h8" />,
     sql: (
       <>
         <rect x="3" y="4" width="18" height="16" rx="2" />

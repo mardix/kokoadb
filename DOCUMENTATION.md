@@ -2,16 +2,17 @@
 
 **KDB** is a fast, lightweight data platform built in Rust on LibSQL/SQLite. It runs locally, in Docker, or on S3-backed storage. You talk to it through **one JSON-over-HTTP RPC endpoint**; an optional read-only PostgreSQL wire listener lets SQL clients such as DBeaver and `psql` browse your tables.
 
-One consistent JSON API, seven capabilities:
+One consistent JSON API, eight capabilities:
 
 | Capability | What you get |
 |---|---|
-| **Data** | Schemaless JSON in namespaces. Filters, joins, aggregation, projection, TTL, soft delete, and transactions. |
+| **DocumentDB** | Schemaless JSON in namespaces. Filters, joins, aggregation, projection, TTL, soft delete, and transactions. |
 | **Identity** | User records, provider links, statuses, and token hashes. Your app authenticates; KDB stores the state. |
 | **Files** | Metadata registry for objects stored elsewhere: ownership, location, hashes, expiry, deletion state. |
 | **Search** | Full-text search (FTS5) over live documents, with background indexing. |
 | **SQL** | Parameterized SQLite queries and user-created tables over HTTP, plus the optional read-only PostgreSQL wire listener. |
 | **Metrics** | Event ingest with bucketed, grouped aggregation over rolling and calendar ranges. |
+| **Streams** | Append-only timelines with lossless compaction, cursor reads, and stream-level filters and counts. |
 | **Admin** | Backups, snapshots, S3 sync, JSONL import/export, background jobs, and a built-in Admin UI. |
 
 ```bash
@@ -37,28 +38,29 @@ That single request creates the database, creates the namespace, and stores the 
 **Getting started**
 - [Quickstart](#quickstart)
 - [Core concepts](#core-concepts)
-- [Scope and boundaries](#scope-and-boundaries)
+  - [Scope and boundaries](#scope-and-boundaries)
 
 **The API**
 - [Endpoints and authentication](#endpoints-and-authentication) — [Authentication modes](#authentication-modes), [Credentials](#credentials)
 - [Request and response contract](#request-and-response-contract)
+  - [Pagination](#pagination)
+  - [Read caching](#read-caching)
 - [Errors](#errors)
-- [Pagination](#pagination)
-- [Read caching](#read-caching)
 - [Operation index](#operation-index)
 
 **Working with data**
-- [Documents](#documents) — [Shared write behavior](#shared-write-behavior), [`insert`](#insert), [`query`](#query), [`update`](#update), [`upsert`](#upsert), [`delete`](#delete), [`count`](#count), [`aggregate`](#aggregate), [`multi_query`](#multi_query), [`transaction`](#transaction), [`set_ttl`](#set_ttl)
-- [Query language](#query-language) — [Filter operators](#filter-operators), [Sorting](#sorting), [Projection](#projection), [Compute operators](#compute-operators)
-- [Lookup operators](#lookup-operators)
-- [Write operators](#write-operators) — [Mutation operators](#mutation-operators), [Positional array updates](#positional-array-updates), [Generator operators](#generator-operators)
-- [Document lifecycle transitions](#document-lifecycle-transitions) — [Shape](#shape), [Attach to an insert](#attach-to-an-insert), [Attach multiple transitions to an update](#attach-multiple-transitions-to-an-update), [`schedule_transition`](#schedule_transition), [`get_transition` and `list_transitions`](#get_transition-and-list_transitions), [`cancel_transition` and `retry_transition`](#cancel_transition-and-retry_transition), [Statuses](#statuses), [Execution rules](#execution-rules)
-- [Search and indexes](#search-and-indexes) — [Full-text search](#full-text-search), [Manual indexes](#manual-indexes)
+- [DocumentDB](#documentdb) — [Shared write behavior](#shared-write-behavior), [`insert`](#insert), [`query`](#query), [`update`](#update), [`upsert`](#upsert), [`delete`](#delete), [`count`](#count), [`aggregate`](#aggregate), [`multi_query`](#multi_query), [`transaction`](#transaction), [`set_ttl`](#set_ttl)
+  - [Query language](#query-language) — [Filter operators](#filter-operators), [Sorting](#sorting), [Projection](#projection), [Compute operators](#compute-operators)
+  - [Lookup operators](#lookup-operators)
+  - [Write operators](#write-operators) — [Mutation operators](#mutation-operators), [Positional array updates](#positional-array-updates), [Generator operators](#generator-operators)
+  - [Document lifecycle transitions](#document-lifecycle-transitions) — [Shape](#shape), [Attach to an insert](#attach-to-an-insert), [Attach multiple transitions to an update](#attach-multiple-transitions-to-an-update), [`schedule_transition`](#schedule_transition), [`get_transition` and `list_transitions`](#get_transition-and-list_transitions), [`cancel_transition` and `retry_transition`](#cancel_transition-and-retry_transition), [Statuses](#statuses), [Execution rules](#execution-rules)
+  - [Search and indexes](#search-and-indexes) — [Full-text search](#full-text-search), [Manual indexes](#manual-indexes)
 
 **Product stores**
 - [Identity store](#identity-store) — [`user_create`](#user_create), [`user_get`](#user_get), [`user_get_details`](#user_get_details), [`user_update`](#user_update), [`user_update_password`](#user_update_password), [`user_query`](#user_query), [`user_link_provider`](#user_link_provider), [`user_unlink_provider`](#user_unlink_provider), [`user_update_status`](#user_update_status), [`user_create_token`](#user_create_token), [`user_get_token`](#user_get_token), [`user_consume_token`](#user_consume_token), [`user_revoke_token`](#user_revoke_token), [`user_delete`](#user_delete)
 - [File catalog](#file-catalog) — [`file_create`](#file_create), [`file_get`](#file_get), [`file_query`](#file_query), [`file_update`](#file_update), [`file_delete`](#file_delete)
 - [Metrics](#metrics) — [`metrics_ingest`](#metrics_ingest), [`metrics_query`](#metrics_query), [`metrics_catalog`](#metrics_catalog)
+- [Streams](#streams) — [`stream_append`](#stream_append), [`stream_read`](#stream_read), [`stream_delete`](#stream_delete), [`stream_drop`](#stream_drop), [`stream_update_metadata`](#stream_update_metadata), [`stream_list`](#stream_list), [`stream_aggregate`](#stream_aggregate)
 - [SQL operations](#sql-operations) — [`sql_execute`](#sql_execute), [`sql_list_tables`](#sql_list_tables), [`sql_get_table_schema`](#sql_get_table_schema), [PostgreSQL wire protocol](#postgresql-wire-protocol)
 
 **Operations and administration**
@@ -70,7 +72,7 @@ That single request creates the database, creates the namespace, and stores the 
 **Running KDB**
 - [Configuration](#configuration)
 - [Deployment](#deployment)
-- [Cookbook](#cookbook) — [Documents](#documents-1), [Shorthand aliases](#shorthand-aliases), [Lifecycle and archive](#lifecycle-and-archive), [Stats, indexes, FTS](#stats-indexes-fts), [Database operations](#database-operations), [Import, export, jobs, SQL](#import-export-jobs-sql), [Product stores](#product-stores-1)
+- [Cookbook](#cookbook) — [DocumentDB examples](#documentdb-examples), [Shorthand aliases](#shorthand-aliases), [Lifecycle and archive](#lifecycle-and-archive), [Stats, indexes, FTS](#stats-indexes-fts), [Database operations](#database-operations), [Import, export, jobs, SQL](#import-export-jobs-sql), [Product stores](#product-stores-1)
 - [Behavior notes and limits](#behavior-notes-and-limits)
 
 **Reference**
@@ -372,9 +374,7 @@ KDB owns two prefixes inside every database:
 
 `sql_execute` rejects any statement naming a table or index with these prefixes, and `sql_list_tables` hides them. You get direct SQL without being able to corrupt platform state.
 
----
-
-## Scope and boundaries
+### Scope and boundaries
 
 KDB deliberately stops short in four places. Knowing where saves time later.
 
@@ -517,6 +517,64 @@ Operation-specific fields are nested under `data`.
 
 `status: "partial"` is returned only by batch operations (`multi_query`, `transaction`) running with `on_error: "continue"` when at least one child failed at runtime. `data.results[]` holds per-child outcomes in request order.
 
+### Pagination
+
+Read operations support two interchangeable paging styles. **If `limit` or `offset` is supplied, offset mode wins.**
+
+| Mode | Fields | Default |
+|---|---|---|
+| Offset | `limit`, `offset` | `limit` = `KOKOADB_QUERY_DEFAULT_LIMIT` (50), `offset` = 0 |
+| Page | `page`, `per_page` | `page` = 1, `per_page` = configured limit |
+
+Responses carry both shapes so clients can use either:
+
+```json
+{
+  "status": "success",
+  "data": {
+    "count": 25,
+    "total_items": 84,
+    "items": [],
+    "limit": 25,
+    "offset": 25,
+    "next_offset": 50,
+    "prev_offset": 0,
+    "pagination": {
+      "total_items": 84,
+      "count": 25,
+      "per_page": 25,
+      "page": 2,
+      "total_pages": 4,
+      "next_page": 3,
+      "prev_page": 1
+    }
+  }
+}
+```
+
+`count` is the number of items in this page. `total_items` is the number matched by the query. `next_offset` / `next_page` are `null` at the end of the result set.
+
+> `export_jsonl` accepts `page`/`per_page` for shape compatibility but executes using `limit` and `offset`. Use those two for deterministic exports.
+
+### Read caching
+
+`payload.cache` applies to `count`, `query`, and `aggregate`.
+
+| Value | Behavior |
+|---|---|
+| `false` or `0` | Bypass the cache. |
+| `true` or `1` | Use the default TTL (`KOKOADB_CACHE_TTL_SECS`, default 60s). |
+| `N > 1` | Use a per-request TTL of `N` seconds. |
+| `-1` | Invalidate the relevant cache scope, then run uncached. |
+
+Setting `KOKOADB_CACHE_TTL_SECS=0` disables the read cache entirely.
+
+Default and custom-TTL responses share a 64 MiB admission budget per instance, estimated from serialized JSON and cache key lengths. Entries larger than 2 MiB or that would exceed the shared budget are served without being cached. Existing entry-count limits still apply. The maintenance worker removes expired custom-TTL entries.
+
+Metrics queries use a separate cache controlled by `KOKOADB_METRIC_EVENTS_CACHE_TTL_SECS` (default 30s) with the same `payload.cache` semantics. Note that `metrics_ingest` does **not** invalidate the metrics cache on every ingest.
+
+Lookups have their own request-local cache — see [`cache_lookup`](#cache_lookup--request-local-reuse).
+
 ---
 
 ## Errors
@@ -567,73 +625,13 @@ Top-level errors carry a single human-readable string. Child results inside `mul
 
 ---
 
-## Pagination
-
-Read operations support two interchangeable paging styles. **If `limit` or `offset` is supplied, offset mode wins.**
-
-| Mode | Fields | Default |
-|---|---|---|
-| Offset | `limit`, `offset` | `limit` = `KOKOADB_QUERY_DEFAULT_LIMIT` (50), `offset` = 0 |
-| Page | `page`, `per_page` | `page` = 1, `per_page` = configured limit |
-
-Responses carry both shapes so clients can use either:
-
-```json
-{
-  "status": "success",
-  "data": {
-    "count": 25,
-    "total_items": 84,
-    "items": [],
-    "limit": 25,
-    "offset": 25,
-    "next_offset": 50,
-    "prev_offset": 0,
-    "pagination": {
-      "total_items": 84,
-      "count": 25,
-      "per_page": 25,
-      "page": 2,
-      "total_pages": 4,
-      "next_page": 3,
-      "prev_page": 1
-    }
-  }
-}
-```
-
-`count` is the number of items in this page. `total_items` is the number matched by the query. `next_offset` / `next_page` are `null` at the end of the result set.
-
-> `export_jsonl` accepts `page`/`per_page` for shape compatibility but executes using `limit` and `offset`. Use those two for deterministic exports.
-
----
-
-## Read caching
-
-`payload.cache` applies to `count`, `query`, and `aggregate`.
-
-| Value | Behavior |
-|---|---|
-| `false` or `0` | Bypass the cache. |
-| `true` or `1` | Use the default TTL (`KOKOADB_CACHE_TTL_SECS`, default 60s). |
-| `N > 1` | Use a per-request TTL of `N` seconds. |
-| `-1` | Invalidate the relevant cache scope, then run uncached. |
-
-Setting `KOKOADB_CACHE_TTL_SECS=0` disables the read cache entirely.
-
-Default and custom-TTL responses share a 64 MiB admission budget per instance, estimated from serialized JSON and cache key lengths. Entries larger than 2 MiB or that would exceed the shared budget are served without being cached. Existing entry-count limits still apply. The maintenance worker removes expired custom-TTL entries.
-
-Metrics queries use a separate cache controlled by `KOKOADB_METRIC_EVENTS_CACHE_TTL_SECS` (default 30s) with the same `payload.cache` semantics. Note that `metrics_ingest` does **not** invalidate the metrics cache on every ingest.
-
-Lookups have their own request-local cache — see [`cache_lookup`](#cache_lookup--request-local-reuse).
-
----
-
 ## Operation index
 
 Find the operation by task; the reference follows in the same order.
 
-### Document data
+<a id="document-data"></a>
+
+### DocumentDB operations
 
 | Operation | Required input | Purpose |
 |---|---|---|
@@ -697,6 +695,18 @@ Find the operation by task; the reference follows in the same order.
 | [`file_query`](#file_query) | None | Search and paginate file metadata. |
 | [`file_update`](#file_update) | `id` | Update mutable file metadata. |
 | [`file_delete`](#file_delete) | `id` | Soft-delete or purge file metadata. |
+
+### Stream operations
+
+| Operation | Required payload | Purpose |
+|---|---|---|
+| [`stream_append`](#stream_append) | `stream`, `items`, and `type` on first append | Create a stream on demand and append an atomic batch. |
+| [`stream_read`](#stream_read) | `stream` | Page through recent and compacted messages together. |
+| [`stream_delete`](#stream_delete) | `stream`, `seq` | Delete one message without changing other sequences. |
+| [`stream_drop`](#stream_drop) | `stream` | Delete a stream and all its messages. |
+| [`stream_update_metadata`](#stream_update_metadata) | `stream`, `metadata` | Replace stream metadata without changing its type. |
+| [`stream_list`](#stream_list) | None | Filter and page stream summaries without reading messages. |
+| [`stream_aggregate`](#stream_aggregate) | None | Count streams and sum message counters, optionally by type. |
 
 ### Namespace lifecycle
 
@@ -780,7 +790,9 @@ Find the operation by task; the reference follows in the same order.
 
 ---
 
-## Documents
+<a id="documents"></a>
+
+## DocumentDB
 
 The primary API for storing and retrieving JSON. Every operation targets the database named by top-level `db` and — unless it explicitly supports `scope: "all"` — one concrete `namespace`.
 
@@ -1966,7 +1978,7 @@ Clear a TTL:
 
 ---
 
-## Query language
+### Query language
 
 Reads and writes share a small set of operator families. Projection is **not** an operator family: `fields` and `exclude_fields` shape the response after lookup and compute processing.
 
@@ -1978,7 +1990,7 @@ Reads and writes share a small set of operator families. Projection is **not** a
 | [Mutation operators](#mutation-operators) | `update` data objects | Transform existing numbers, arrays, and fields in place. |
 | [Generator operators](#generator-operators) | `data`, `insert_data`, `update_data` | Generate timestamps, identifiers, and hashes before persistence. |
 
-### Filter operators
+#### Filter operators
 
 A filter is an object whose ordinary keys are document field paths and whose `$` keys are operators. Dot notation addresses nested fields. Multiple fields in one object are implicitly joined with **AND**.
 
@@ -1999,7 +2011,7 @@ Multiple operators on one field are also ANDed:
 }
 ```
 
-#### Logical
+##### Logical
 
 | Operator | Operand | Definition | Example |
 |---|---|---|---|
@@ -2008,7 +2020,7 @@ Multiple operators on one field are also ANDed:
 | `$nor` | Non-empty filter array | None of the children may match. | `{"$nor":[{"status":"banned"},{"status":"deleted"}]}` |
 | `$not` | One filter object | Negates the nested filter. | `{"$not":{"profile.country":"US"}}` |
 
-#### Comparison
+##### Comparison
 
 | Operator | Operand | Definition | Example |
 |---|---|---|---|
@@ -2021,7 +2033,7 @@ Multiple operators on one field are also ANDed:
 | `$between` | Exactly two values | Inclusively between lower and upper. | `{"profile.age":{"$between":[18,65]}}` |
 | `$exists` | Boolean | `true` requires a non-null path; `false` requires missing or null. | `{"profile.phone":{"$exists":true}}` |
 
-#### Membership and arrays
+##### Membership and arrays
 
 | Operator | Operand | Definition | Example |
 |---|---|---|---|
@@ -2044,7 +2056,7 @@ Multiple operators on one field are also ANDed:
 }
 ```
 
-#### Array wildcards
+##### Array wildcards
 
 Use `[]` in a field path when the element index is unknown. **Each wildcard path is an independent existential condition.**
 
@@ -2062,7 +2074,7 @@ This means *some* element has `name == "Ada"` and *some* element has `age >= 18`
 - Only the exact `[]` suffix is accepted; `[*]` is invalid.
 - Wildcard paths work anywhere the shared filter compiler is used — document filters, identity `data.*` filters, and file `metadata.*` filters.
 
-#### String
+##### String
 
 | Operator | Operand | Definition | Example |
 |---|---|---|---|
@@ -2075,7 +2087,7 @@ This means *some* element has `name == "Ada"` and *some* element has `age >= 18`
 | `$icontains` | String | Case-insensitive substring. | `{"title":{"$icontains":"database"}}` |
 | `$regex` | Regex pattern | Matches via SQLite's registered `REGEXP` function. | `{"code":{"$regex":"^[A-Z]{3}-[0-9]+$"}}` |
 
-#### Type
+##### Type
 
 | Operator | Operand | Definition | Example |
 |---|---|---|---|
@@ -2083,7 +2095,7 @@ This means *some* element has `name == "Ada"` and *some* element has `age >= 18`
 
 Tokens: `number`, `boolean`, `string`, `array`, `object`, `null`, `integer`, `real`, `text`, `true`, `false`.
 
-#### Complete example
+##### Complete example
 
 ```json
 {
@@ -2141,7 +2153,7 @@ Tokens: `number`, `boolean`, `string`, `array`, `object`, `null`, `integer`, `re
 }
 ```
 
-### Sorting
+#### Sorting
 
 `sort` accepts an object or a comma-separated string. Dot paths are supported; a missing direction means ascending.
 
@@ -2172,7 +2184,7 @@ The last form normalizes to `first_name ASC, last_name ASC`.
 | Lookup candidates | `_created_at DESC` |
 | `export_jsonl` | `_created_at DESC` |
 
-### Projection
+#### Projection
 
 Projection shapes returned documents without modifying stored data. It runs **after** lookups and per-row compute, so projected responses can include or remove lookup aliases and computed fields.
 
@@ -2184,7 +2196,7 @@ Projection shapes returned documents without modifying stored data. It runs **af
 | Dot paths | Preserve nested object structure rather than flattening keys. |
 | Protected | `_id`, `_user_id`, and an included `_namespace` cannot be excluded. |
 
-#### `fields` — inclusion
+##### `fields` — inclusion
 
 ```json
 {
@@ -2222,7 +2234,7 @@ Given:
 }
 ```
 
-#### `exclude_fields` — exclusion
+##### `exclude_fields` — exclusion
 
 ```json
 {
@@ -2248,7 +2260,7 @@ Given `{"_id":"u1","profile":{"city":"London","country":"GB"},"security":{"ssn":
 }
 ```
 
-#### Combining both
+##### Combining both
 
 ```json
 {
@@ -2259,7 +2271,7 @@ Given `{"_id":"u1","profile":{"city":"London","country":"GB"},"security":{"ssn":
 
 `exclude_fields` cannot restore a path omitted by `fields`; it only removes data from the inclusion result.
 
-#### Arrays
+##### Arrays
 
 Projection dot notation traverses nested **objects**. Arrays are projected as complete values, not element-by-element schemas. Given:
 
@@ -2275,7 +2287,7 @@ Projection dot notation traverses nested **objects**. Arrays are projected as co
 
 `"fields": ["items"]` returns the full array. A path like `items[].sku` does **not** reshape every element. If element-level shaping is required: store the shape directly, use a lookup whose related documents have their own `fields`, or transform the response in the application.
 
-#### System and query-generated fields
+##### System and query-generated fields
 
 | Field | Projection behavior |
 |---|---|
@@ -2305,7 +2317,7 @@ FTS projection:
 }
 ```
 
-#### Processing order
+##### Processing order
 
 1. Retrieve and decorate base documents with configured timestamps and namespace metadata.
 2. Overlay pending accepted-write state for exact-ID reads.
@@ -2317,7 +2329,7 @@ FTS projection:
 
 Top-level `fields` and `exclude_fields` do **not** project the user attachment map — use `attach_user_fields`.
 
-#### Availability by context
+##### Availability by context
 
 | Context | Supported controls | Notes |
 |---|---|---|
@@ -2327,7 +2339,7 @@ Top-level `fields` and `exclude_fields` do **not** project the user attachment m
 | Individual lookup | `fields` only | `exclude_fields` is not a lookup property. |
 | `attach_users` | `attach_user_fields` | Its own attachment-specific projection. |
 
-#### Worked example
+##### Worked example
 
 Stored document:
 
@@ -2379,7 +2391,7 @@ Projecting lookup and computed fields:
 }
 ```
 
-### Compute operators
+#### Compute operators
 
 Compute operators have two execution modes:
 
@@ -2399,14 +2411,14 @@ Each compute definition must contain exactly one primary operator. `$distinct: t
 | `$size` | **Not supported** | Array length, object key count, string character count, or `null`. | `"item_count":{"$size":"items"}` |
 | `$join` | **Not supported** | Concatenates literals and `$field.path` references into a string. | `"full_name":{"$join":["$first_name"," ","$last_name"]}` |
 
-#### Modifiers
+##### Modifiers
 
 | Modifier | Definition | Example |
 |---|---|---|
 | `$distinct: true` | De-duplicates values before `$count`, `$sum`, or `$avg`. | `{"$count":"country","$distinct":true}` |
 | `$filter: {...}` | Metric-local filter. `aggregate` accepts the full filter operator set. Per-row array filtering accepts `$and`, `$or`, direct equality, `$eq`, `$ne`, `$in`, `$nin`. | `{"$count":"events[]","$filter":{"status":"ok"}}` |
 
-#### Aggregate example
+##### Aggregate example
 
 ```json
 {
@@ -2426,7 +2438,7 @@ Each compute definition must contain exactly one primary operator. `$distinct: t
 }
 ```
 
-#### Per-row example
+##### Per-row example
 
 ```json
 {
@@ -2469,14 +2481,14 @@ Each compute definition must contain exactly one primary operator. `$distinct: t
 
 ---
 
-## Lookup operators
+### Lookup operators
 
 Lookups enrich each query result with documents from another namespace **in the same database**. `payload.lookups` is an object map: each key is the response alias, each value is a lookup specification.
 
 - `local_field` always reads from the **current result context**.
 - `foreign_field` always reads from **candidate documents** in the `from` namespace.
 
-### Properties
+#### Properties
 
 | Property | Type | Default | Description |
 |---|---|---|---|
@@ -2496,7 +2508,7 @@ Lookups enrich each query result with documents from another namespace **in the 
 | `cache_lookup` | bool | `true` | Reuses identical foreign candidate reads within the current request. |
 | `lookups` | object | — | Nested lookup map evaluated against matched foreign documents. |
 
-### `from` — foreign namespace
+#### `from` — foreign namespace
 
 Names the namespace holding candidates. Lookups stay inside the database selected by the outer request; **they cannot join across database files**.
 
@@ -2512,7 +2524,7 @@ Names the namespace holding candidates. Lookups stay inside the database selecte
 }
 ```
 
-### `local_field` — current-side values
+#### `local_field` — current-side values
 
 Resolves values from the current result context. A plain path is equivalent to `$self.<path>`.
 
@@ -2550,7 +2562,7 @@ Context prefixes enable nested and dependency-aware paths:
 }
 ```
 
-### `foreign_field` — related-side values
+#### `foreign_field` — related-side values
 
 Always evaluated on candidates from `from`. Nested paths use dot notation:
 
@@ -2571,7 +2583,7 @@ Flatten a foreign array when matching one local value against its members:
 
 Candidates missing the foreign path simply do not match. `strict_path` applies to **current-context** paths and dynamic filter tokens, not to every candidate's foreign path.
 
-### `multi` — response cardinality
+#### `multi` — response cardinality
 
 `multi: false` returns one object — the first relationship match after lookup sorting — or `null`:
 
@@ -2594,7 +2606,7 @@ Candidates missing the foreign path simply do not match. `strict_path` applies t
 
 Use `multi: false` for one-to-one and many-to-one; `multi: true` for one-to-many and many-to-many.
 
-### `filter` — restricting foreign candidates
+#### `filter` — restricting foreign candidates
 
 Applies filter operators only to the `from` namespace, evaluated **before** relationship matching. Static and context-derived values may be combined.
 
@@ -2630,7 +2642,7 @@ Applies filter operators only to the `from` namespace, evaluated **before** rela
 
 Any string filter value beginning with `$root.`, `$parent.`, `$self.`, or `$lookup.` is resolved from that context before the foreign query runs.
 
-### `fields` — lookup-level projection
+#### `fields` — lookup-level projection
 
 Applies inclusion projection to each matched foreign document before attaching it. `_id` remains protected. Lookup candidate loading does **not** attach the document table's external `_user_id` column to related documents.
 
@@ -2666,7 +2678,7 @@ Lookup specifications do not support `exclude_fields` — use an explicit `field
 
 Omitting `vendor_id` here would leave the nested vendor lookup without its local value.
 
-### `sort` and `limit` — choosing related results
+#### `sort` and `limit` — choosing related results
 
 `sort` orders foreign candidates before `multi: false` picks its first match and before `limit` truncates a multi-result.
 
@@ -2687,7 +2699,7 @@ Omitting `vendor_id` here would leave the nested vendor lookup without its local
 
 > Keep lookup limits bounded: the cap applies **per root document, per lookup alias**. A page of 50 roots with `limit: 100` is 5,000 related documents.
 
-### `preserve_order` and `dedupe`
+#### `preserve_order` and `dedupe`
 
 `preserve_order: true` is meaningful for `$in`: it reorders matched foreign documents according to the flattened local values. Useful for ordered id lists such as favorites, playlists, or manually ranked content.
 
@@ -2704,7 +2716,7 @@ Omitting `vendor_id` here would leave the nested vendor lookup without its local
 }
 ```
 
-### `on_missing` — no-match behavior
+#### `on_missing` — no-match behavior
 
 Applies when the local path resolves no values or no foreign document matches.
 
@@ -2716,7 +2728,7 @@ Applies when the local path resolves no values or no foreign document matches.
 
 > `on_missing: "drop"` behaves like a required relationship. It removes root documents **after** lookup processing, so `data.count` for the page can be lower than expected while `data.total_items` still reflects the base query.
 
-### `strict_path` — missing context validation
+#### `strict_path` — missing context validation
 
 With the default `false`, a missing local/context path produces no values and follows `on_missing`. With `true`, a missing `local_field` or a missing context token used by lookup `filter` **rejects the request**.
 
@@ -2729,7 +2741,7 @@ With the default `false`, a missing local/context path produces no values and fo
 
 Use strict paths when a missing relationship key indicates malformed data. Keep the default for optional relationships.
 
-### `cache_lookup` — request-local reuse
+#### `cache_lookup` — request-local reuse
 
 With the default `true`, identical candidate reads inside one query request are reused. The cache key includes the foreign namespace, foreign path, match mode, resolved local values, resolved filter, and sort definition.
 
@@ -2742,7 +2754,7 @@ This cache:
 
 Set `false` when each lookup execution must independently read candidates.
 
-### Lookup match operators
+#### Lookup match operators
 
 | Operator | Typical direction | Meaning | Example paths |
 |---|---|---|---|
@@ -2753,7 +2765,7 @@ Set `false` when each lookup execution must independently read candidates.
 
 The names communicate relationship direction. Internally, the selected local and foreign paths are flattened as requested and compared for intersecting values.
 
-### Path contexts
+#### Path contexts
 
 | Prefix | Resolves from | Typical use |
 |---|---|---|
@@ -2764,7 +2776,7 @@ The names communicate relationship direction. Internally, the selected local and
 
 Array traversal uses `[]`, e.g. `$lookup.items[].product_id`. Sibling aliases that do not depend on each other run **concurrently**. References create a dependency graph; KDB topologically schedules them, permits forward references, and rejects unknown aliases or cycles.
 
-### Nested lookups
+#### Nested lookups
 
 Nested `lookups` run against each document matched by the containing lookup. Each nested alias attaches to that **related** document, not to the root item.
 
@@ -2816,7 +2828,7 @@ Nested `lookups` run against each document matched by the containing lookup. Eac
 }
 ```
 
-### Lookup depth
+#### Lookup depth
 
 Depth counts **nested lookup scopes**, not aliases or dependency edges.
 
@@ -2865,9 +2877,9 @@ Override rules:
 - The request remains subject to `KOKOADB_OPERATION_TIMEOUT_MS`, lookup limits, and bounded lookup concurrency.
 - Cycles and unknown `$lookup.<alias>` references are rejected regardless of depth settings.
 
-### Relationship patterns
+#### Relationship patterns
 
-#### One-to-one with `$eq`
+##### One-to-one with `$eq`
 
 Orders contain `customer_id`; users expose `_id`.
 
@@ -2900,7 +2912,7 @@ Orders contain `customer_id`; users expose `_id`.
 }
 ```
 
-#### One-to-many with `$in` and preserved order
+##### One-to-many with `$in` and preserved order
 
 A user stores book ids in `favorite_books`. The `[]` suffix flattens that local array.
 
@@ -2937,7 +2949,7 @@ A user stores book ids in `favorite_books`. The `[]` suffix flattens that local 
 }
 ```
 
-#### Foreign array with `$contains`
+##### Foreign array with `$contains`
 
 The current document has one `skill_id`; each team has a `skill_ids` array.
 
@@ -2972,7 +2984,7 @@ The current document has one `skill_id`; each team has a `skill_ids` array.
 }
 ```
 
-#### Array-to-array with `$overlap`
+##### Array-to-array with `$overlap`
 
 ```json
 {
@@ -2998,7 +3010,7 @@ The current document has one `skill_id`; each team has a `skill_ids` array.
 
 An explicit lookup `filter` is the way to remove the current document from a self-lookup, when the application has a suitable distinguishing field.
 
-#### Nested lookup with root and parent context
+##### Nested lookup with root and parent context
 
 Resolve order items, then each item's product, requiring the product tenant to equal the root order's tenant.
 
@@ -3036,7 +3048,7 @@ Resolve order items, then each item's product, requiring the product tenant to e
 
 At this nested level `$self` is the order item, `$parent` is the root order that produced the items lookup, and `$root` is also the original order. At deeper levels `$parent` and `$root` differ.
 
-#### Forward dependency
+##### Forward dependency
 
 Alias order in the request does not control execution. Here `vendors` appears first but waits for `books`, because its local path references `$lookup.books`.
 
@@ -3080,11 +3092,11 @@ Alias order in the request does not control execution. Here `vendors` appears fi
 
 ---
 
-## Write operators
+### Write operators
 
 Three tools change *what* gets written: mutation operators transform stored values, positional selectors target matching array elements, and generator operators produce values at write time.
 
-### Mutation operators
+#### Mutation operators
 
 Mutation operators are for `update`. They operate on the current stored document and support dot-path keys such as `profile.login_count`. Each operator object must be the **complete value** assigned to that path.
 
@@ -3102,7 +3114,7 @@ Mutation operators are for `update`. They operate on the current stored document
 
 `$rename` cannot target `_id`, `_created_at`, or `_modified_at`, and cannot move a field beneath itself.
 
-#### Worked example
+##### Worked example
 
 Given:
 
@@ -3148,7 +3160,7 @@ Result:
 }
 ```
 
-#### Strictness
+##### Strictness
 
 Controlled by `KOKOADB_STRICT_MUTATIONS_OPERATORS`:
 
@@ -3159,7 +3171,7 @@ Controlled by `KOKOADB_STRICT_MUTATIONS_OPERATORS`:
 
 Permissive mode is forgiving during migrations; strict mode is better once your write paths are stable.
 
-### Positional array updates
+#### Positional array updates
 
 Use named positional selectors when an update should affect only array elements matching a condition. The syntax is `$[name]` in the mutation path, with the condition supplied in `payload.array_filters`.
 
@@ -3202,7 +3214,7 @@ Rules:
 
 Available in direct `update`, bulk/filter updates, data-array updates, `upsert` updates, transactions, and accepted-write preparation.
 
-### Generator operators
+#### Generator operators
 
 Generator operators are exact single-key `@` directive objects embedded anywhere in `data`, `insert_data`, or `update_data`. Recognized directives are resolved immediately before persistence.
 
@@ -3219,7 +3231,7 @@ Generator operators are exact single-key `@` directive objects embedded anywhere
 
 Each occurrence is evaluated independently, including inside array items and nested objects. Prefixes and suffixes appear in the returned string but do **not** count toward `len`.
 
-#### `@now`
+##### `@now`
 
 `@now: true` returns the current UTC datetime using the default `%Y-%m-%dT%H:%M:%SZ` format. Shifts apply before formatting.
 
@@ -3277,7 +3289,7 @@ Common format tokens:
 }
 ```
 
-#### `@timestamp`
+##### `@timestamp`
 
 Returns the current Unix timestamp in **milliseconds** as a JSON integer. Accepts the same signed `days`, `hours`, `minutes`, `seconds` shifts as `@now`. It does not accept `format` — use `@now` for a formatted string.
 
@@ -3289,7 +3301,7 @@ Returns the current Unix timestamp in **milliseconds** as a JSON integer. Accept
 }
 ```
 
-#### `@uuidv4` and `@uuidv7`
+##### `@uuidv4` and `@uuidv7`
 
 `@uuidv4` is random. `@uuidv7` embeds time ordering and is preferable when lexicographically sortable identifiers improve index locality. Both accept the same options.
 
@@ -3309,7 +3321,7 @@ Returns the current Unix timestamp in **milliseconds** as a JSON integer. Accept
 }
 ```
 
-#### `@randomid`
+##### `@randomid`
 
 Produces an unbiased secure random string. `len` controls only the generated portion.
 
@@ -3337,7 +3349,7 @@ Produces an unbiased secure random string. `len` controls only the generated por
 }
 ```
 
-#### `@hash`
+##### `@hash`
 
 Deterministically hashes one string and returns lowercase hexadecimal.
 
@@ -3357,7 +3369,7 @@ Deterministically hashes one string and returns lowercase hexadecimal.
 
 > `@hash` is **not** password hashing, encryption, or HMAC signing. Passwords, authentication tokens, and keyed signatures must be processed by the application with an appropriate security-specific mechanism.
 
-#### Complete write
+##### Complete write
 
 ```json
 {
@@ -3397,7 +3409,7 @@ Generated values vary per execution; the concrete values above illustrate output
 
 ---
 
-## Document lifecycle transitions
+### Document lifecycle transitions
 
 Lifecycle transitions are durable, named, **one-time conditional mutations**. Use them when a document should change later only if its state still satisfies a condition — expiring an unaccepted invitation, timing out an unfinished job, publishing content, assigning a TTL after a status change.
 
@@ -3407,7 +3419,7 @@ Compare with TTL:
 - A transition evaluates current document state at `execute_at` and **conditionally** updates fields.
 - A transition may set `ttl_seconds` and `expiry_behavior`, delegating later expiration back to TTL.
 
-### Shape
+#### Shape
 
 `payload.lifecycle` accepts one object or a non-empty array. Every item requires a unique `name`, exactly one time selector, a `when` filter object, and a non-empty `update` object.
 
@@ -3421,7 +3433,7 @@ Compare with TTL:
 | `ttl_seconds` | int | No | `1+` assigns a TTL from execution time; `0` clears the existing TTL. |
 | `expiry_behavior` | string | No | `archive` or `delete`, applied with the transition. |
 
-### Attach to an insert
+#### Attach to an insert
 
 A singular insert can create the document and its transitions in the same SQLite transaction. Bulk `data: [...]` with lifecycle is rejected.
 
@@ -3443,7 +3455,7 @@ A singular insert can create the document and its transitions in the same SQLite
 }
 ```
 
-### Attach multiple transitions to an update
+#### Attach multiple transitions to an update
 
 An explicit-ID update may atomically alter a document and schedule several independent transitions. Filter updates and update arrays cannot carry lifecycle definitions.
 
@@ -3495,7 +3507,7 @@ Committed write responses include scheduling metadata:
 
 > Accepted writes return prepared document acknowledgement data but **do not promise transition ids** before the queued write commits. Use `list_transitions` with the document id, or use committed mode when you need the ids immediately.
 
-### `schedule_transition`
+#### `schedule_transition`
 
 Creates or replaces one named transition without otherwise modifying the document. `document_id` or `id` is required. Namespace is optional because document ids are global; when supplied it is a strict ownership check.
 
@@ -3518,7 +3530,7 @@ Creates or replaces one named transition without otherwise modifying the documen
 }
 ```
 
-### `get_transition` and `list_transitions`
+#### `get_transition` and `list_transitions`
 
 Select one transition with `transition_id`, or with `document_id` plus `name`:
 
@@ -3548,7 +3560,7 @@ Select one transition with `transition_id`, or with `document_id` plus `name`:
 
 Transition items expose `transition_id`, `document_id`, `namespace`, `name`, `execute_at`, `when`, `update`, TTL options, `status`, `attempts`, error/skip diagnostics, and timestamps.
 
-### `cancel_transition` and `retry_transition`
+#### `cancel_transition` and `retry_transition`
 
 Cancellation only changes a `pending` transition, retaining it as `cancelled` history:
 
@@ -3570,7 +3582,7 @@ Execution failures remain `failed`; **there is no automatic retry.** Explicit re
 }
 ```
 
-### Statuses
+#### Statuses
 
 | Status | Meaning |
 |---|---|
@@ -3581,7 +3593,7 @@ Execution failures remain `failed`; **there is no automatic retry.** Explicit re
 | `failed` | Evaluation or update failed; inspect `last_error` and retry explicitly if appropriate. |
 | `cancelled` | Pending execution was intentionally disabled. |
 
-### Execution rules
+#### Execution rules
 
 - The background reaper runs a bounded lifecycle pass for active databases, selecting at most **100 due rows per database pass** and submitting execution through the per-database committed write coordinator.
 - `reap_db` runs both TTL maintenance and due lifecycle transitions immediately.
@@ -3593,9 +3605,9 @@ Execution failures remain `failed`; **there is no automatic retry.** Explicit re
 
 ---
 
-## Search and indexes
+### Search and indexes
 
-### Full-text search
+#### Full-text search
 
 FTS uses SQLite FTS5 over **live documents only**.
 
@@ -3615,7 +3627,7 @@ To pause search without removing the index, call `enable_fts_index` with `enable
 
 See [full-text query](#full-text-query) for search syntax, scoring, and constraints.
 
-### Manual indexes
+#### Manual indexes
 
 | Operation | Required | Optional |
 |---|---|---|
@@ -4520,6 +4532,223 @@ List dimensions for one event:
 
 ---
 
+## Streams
+
+A stream is a named timeline inside an existing KDB database, independent of document namespaces. Use it for ordered chat history or application logs. KDB stores new messages as SQLite rows and automatically packs older ones into lossless Zstandard chunks in the same database. This is not a notification or live delivery API; use polling, SSE, or WebSockets for delivery.
+
+<a id="stream_append"></a>
+
+### `stream_append`
+
+```json
+{
+  "db": "tenant-42/main",
+  "operation": "stream_append",
+  "payload": {
+    "stream": "conversation-123",
+    "type": "chat",
+    "tenant_id": "tenant-42",
+    "user_id": "user-17",
+    "metadata": {
+      "status": "open",
+      "customer_id": "cust-42"
+    },
+    "items": [
+      {
+        "role": "user",
+        "text": "Can you check my order?"
+      }
+    ]
+  }
+}
+```
+
+The first append creates the stream, not the database. Names are unique per database and at most 256 bytes; `type` is required on creation, at most 64 bytes, and immutable. Later appends can omit both `type` and `metadata`. A different type returns a conflict; use `stream_update_metadata` to change metadata.
+
+Optional `tenant_id` and `user_id` are nullable, indexed text columns on the stream, not fields inside `metadata` or on individual messages. Supply them on the first append as nonempty strings of up to 256 UTF-8 bytes after trimming. Later appends may omit them or repeat the same values; a different value returns a conflict. Existing streams start with both IDs set to `null`. These fields are application identifiers, not foreign keys or authorization checks; stream names remain unique across the database.
+
+Append between 1 and 200 JSON objects at once, with a 1 MiB total serialized message budget. Each message including its envelope must fit the configured chunk limit. A successful append assigns increasing sequences starting at 1 and returns `stream`, `count`, `first_seq`, and `last_seq`. Stream mutations wait for commit and reject `commit: false`. Append does not deduplicate retries. In S3 mode, local commit and remote durability still follow the instance's replication policy.
+
+<a id="stream_read"></a>
+
+### `stream_read`
+
+```json
+{
+  "db": "tenant-42/main",
+  "operation": "stream_read",
+  "payload": {
+    "stream": "conversation-123",
+    "before": 241,
+    "limit": 2
+  }
+}
+```
+
+Without a cursor, read the latest page. `before` (positive) walks toward older messages and `after` (zero or greater) walks toward newer ones. Both are exclusive and cannot be combined. The page is always oldest to newest and may contain both regular and compacted messages. The limit defaults to 50, is capped at 200, and the page can stop earlier at the 1 MiB message budget.
+
+```json
+{
+  "status": "success",
+  "data": {
+    "stream": "conversation-123",
+    "type": "chat",
+    "tenant_id": "tenant-42",
+    "user_id": "user-17",
+    "metadata": {
+      "status": "open",
+      "customer_id": "cust-42"
+    },
+    "created_at": "2026-12-17T18:00:00Z",
+    "last_append_at": "2026-12-17T18:00:02Z",
+    "count": 2,
+    "items": [
+      {
+        "seq": 239,
+        "ts": "2026-12-17T18:00:01.000Z",
+        "data": {
+          "role": "user",
+          "text": "Hi"
+        }
+      },
+      {
+        "seq": 240,
+        "ts": "2026-12-17T18:00:02.000Z",
+        "data": {
+          "role": "assistant",
+          "text": "How can I help?"
+        }
+      }
+    ],
+    "first_seq": 239,
+    "last_seq": 240,
+    "has_older": true,
+    "has_newer": false,
+    "stats": {
+      "total_items": 240,
+      "recent_items": 100,
+      "compacted_items": 140,
+      "chunks": 2
+    }
+  }
+}
+```
+
+`count` is the page size; `stats.total_items` counts live messages across the entire stream. Continue with `before: first_seq` or `after: last_seq`. An empty page has null sequence bounds and false navigation flags; polling clients should retain their last cursor. An unknown stream returns 404.
+
+<a id="stream_delete"></a>
+
+### `stream_delete`
+
+```json
+{
+  "db": "tenant-42/main",
+  "operation": "stream_delete",
+  "payload": {
+    "stream": "conversation-123",
+    "seq": 240
+  }
+}
+```
+
+Delete one live message. KDB either removes a recent row or rewrites its chunk, removing the chunk if it becomes empty. The response includes `deleted: false` if the message was already absent. Gaps are normal; cursors still work and sequences are not reused. Deletion is permanent in the live database but does not modify older backups.
+
+<a id="stream_drop"></a>
+
+### `stream_drop`
+
+```json
+{
+  "db": "tenant-42/main",
+  "operation": "stream_drop",
+  "payload": {
+    "stream": "conversation-123"
+  }
+}
+```
+
+Drop a stream and all its messages in one transaction; the response includes the deleted message count. Recreating the same name creates a new timeline, so discard old cursors. Deletion is permanent in the live database but does not modify older backups.
+
+<a id="stream_update_metadata"></a>
+
+### `stream_update_metadata`
+
+```json
+{
+  "db": "tenant-42/main",
+  "operation": "stream_update_metadata",
+  "payload": {
+    "stream": "conversation-123",
+    "metadata": {
+      "status": "closed",
+      "customer_id": "cust-42"
+    }
+  }
+}
+```
+
+Replace the entire metadata object. Send `{}` to clear it. Metadata is limited to 8 KiB; putting a field here makes it filterable at the stream level, not at the message level.
+
+<a id="stream_list"></a>
+
+### `stream_list`
+
+```json
+{
+  "db": "tenant-42/main",
+  "operation": "stream_list",
+  "payload": {
+    "prefix": "conversation-",
+    "filter": {
+      "type": "chat",
+      "tenant_id": "tenant-42",
+      "user_id": "user-17",
+      "metadata.status": "open"
+    },
+    "limit": 25,
+    "offset": 0
+  }
+}
+```
+
+`stream_list` returns summaries ordered by stream name, with `items`, `count`, `total_items` (matching streams), `limit`, `offset`, and `next_offset`. Each summary includes `tenant_id` and `user_id`, as does `stream_read`. Filters use [Filter Operators](#filter-operators) on `stream`, `type`, `tenant_id`, `user_id`, `metadata.*`, timestamps `created_at` and `last_append_at`, and counters `total_items`, `recent_items`, `compacted_items`, and `chunks`. An optional exact `type` and case-sensitive name `prefix` combine with the filter.
+
+<a id="stream_aggregate"></a>
+
+### `stream_aggregate`
+
+Count streams and sum their message counters without reading messages. This operation takes the same `filter`, `type`, and `prefix` selectors as [`stream_list`](#stream_list).
+
+```json
+{
+  "db": "tenant-42/main",
+  "operation": "stream_aggregate",
+  "payload": {
+    "filter": {
+      "tenant_id": "tenant-42",
+      "metadata.status": "open"
+    },
+    "group_by": "type",
+    "compute": {
+      "streams": {
+        "$count": "*"
+      },
+      "messages": {
+        "$sum": "total_items"
+      }
+    }
+  }
+}
+```
+
+Without `group_by`, returns one `compute` object. With `group_by: "type"`, returns paginated `items` of `{type, compute}`, ordered by type. The example metrics are the defaults. Custom metrics support `$count: "*"` or `$sum` over any of the four counters. Inventory and aggregation never decompress message bodies.
+
+### Compaction and the Admin UI
+
+By default, KDB keeps 100 recent rows while a stream is active and compacts its remaining tail after 24 hours without an append. The existing maintenance loop checks a bounded set of local databases each minute, including cold local files, without downloading remote databases just for compaction. Use `reap_db` to run one bounded pass for a database immediately; its `streams.compacted_items` reports what moved. Compaction isn't expiration: history stays available until explicitly deleted.
+
+In the selected database's **Streams** workspace, filter by type, prefix, or metadata; inspect totals by type; browse a timeline or its raw JSON; append messages; edit metadata; and delete a message or stream. There is no separate archive view.
+
 ## SQL operations
 
 ### `sql_execute`
@@ -5376,6 +5605,14 @@ KDB fails at startup when `KOKOADB_AUTH_MODE` is invalid, or when `access_key` m
 | `balanced` | 100 | 4 | 10,000 | 10,000 | 1,000 |
 | `throughput` | 250 | 8 | 50,000 | 50,000 | 5,000 |
 
+### Stream compaction settings
+
+| Setting | Default | Description |
+|---|---|---|
+| `KOKOADB_STREAM_HOT_MESSAGES` | `100` | Number of recent rows kept unpacked in an active stream; can be set to `0`. |
+| `KOKOADB_STREAM_COMPACT_AFTER_IDLE_SECS` | `86400` | Idle time before the entire remaining tail is eligible. |
+| `KOKOADB_STREAM_CHUNK_MAX_BYTES` | `262144` | Uncompressed chunk target and per-message write limit, including its envelope. Clamped to 4 KiB–1 MiB. Previously accepted larger messages can still be compacted after lowering this setting. |
+
 ### Replication and snapshots
 
 | Setting | Default | Description |
@@ -5575,7 +5812,10 @@ KOKOADB_S3_SECRET_KEY=...
 
 Copy/paste requests, grouped by task. Examples use `db: "myapp/main"`; send them to `/gateway` with the `X-Access-Key` header in authenticated deployments.
 
-### Documents
+<a id="documents-1"></a>
+<a id="documents-2"></a>
+
+### DocumentDB examples
 
 ```jsonc
 // Insert one document
@@ -6403,6 +6643,19 @@ Every reusable `payload` key. Operation sections remain authoritative where a fi
 | `interval` | string | Bucket: `minute`, `hour`, `day`, `week`, `month`, `year`. |
 | `label` | string | Result label; supports templates like `{{start YYYY-MM-DD}}`. |
 | `bucket_label` | string | Item bucket label template, e.g. `{{bucket HH:mm}}`. |
+
+### Stream payloads
+
+| Field | Type | Description |
+|---|---|---|
+| `stream` | string | Stream name within the existing `db`. Does not use a namespace. |
+| `items` | object[] | Nonempty list of messages for `stream_append`. |
+| `type` | string | Required on first append; also an optional exact selector for list and aggregate. |
+| `metadata` | object | Stream metadata on creation or full replacement via `stream_update_metadata`. |
+| `tenant_id` / `user_id` | string | Optional stream identifiers on the first append. Filter by either using `filter.tenant_id` or `filter.user_id` in list and aggregate. |
+| `seq` | integer | Sequence of the message to delete. |
+| `before` / `after` | integer | Mutually exclusive, exclusive sequence cursors for reading. |
+| `prefix` | string | Stream-name prefix for inventory or aggregation. |
 
 ### Identity
 

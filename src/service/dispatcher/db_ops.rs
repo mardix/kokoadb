@@ -249,6 +249,13 @@ async fn list_commands() -> AppResult<GatewayResponse> {
         "metrics_ingest",
         "metrics_query",
         "metrics_catalog",
+        "stream_append",
+        "stream_read",
+        "stream_delete",
+        "stream_drop",
+        "stream_list",
+        "stream_update_metadata",
+        "stream_aggregate",
         "user_create",
         "user_get",
         "user_query",
@@ -1955,6 +1962,11 @@ async fn reap_db(
     .await?;
     let transition_response = process_due_document_transitions(state, db_path, conn).await?;
     let transition_data = transition_response.data.unwrap_or_else(|| json!({}));
+    let streams = if crate::storage::streams::due(conn, Utc::now().timestamp()).await? {
+        compact_streams(state, db_path).await?.data.unwrap_or_else(|| json!({}))
+    } else {
+        json!({"compacted_items": 0})
+    };
     if stats.has_changes() {
         state
             .db_manager
@@ -1979,7 +1991,8 @@ async fn reap_db(
         "deleted_metric_events": stats.deleted_metric_events,
         "transitioned_identity_statuses": stats.transitioned_identity_statuses,
         "deleted_identity_tokens": stats.deleted_identity_tokens,
-        "document_transitions": transition_data
+        "document_transitions": transition_data,
+        "streams": streams
     }))))
 }
 

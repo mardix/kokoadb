@@ -41,10 +41,11 @@ The UI is organized as a three-level database workspace:
 
 - The KDB home only shows `Home` and `Connections`; it does not open or query a database.
 - Selecting a saved connection verifies it with Ping, then opens that host's cached database inventory.
-- Selecting a database opens its overview with quick stats and links to `Data`, `Identity`, `Files`, `Metrics`, `Search`, and `SQL`.
+- Selecting a database opens its overview with quick stats and links to `DocumentDB`, `Identity`, `Files`, `Metrics`, `Streams`, and `SQL`.
 - Database-scoped navigation also exposes raw `Query`, detailed `Stats`, and `Database Admin` tools.
 - Contextual back actions move from a database to its host inventory, then from the host back to KDB home.
 - Files uses a browse-first inventory with dedicated Add File, Update, and Query workspaces plus a focused file-detail modal.
+- Streams lists timelines by name, type, tenant ID, user ID, or metadata; shows recent and compacted message counts; and supports JSON inspection, appending, and confirmed deletions.
 - Request controls are collapsible and keep the response visible below.
 - Response viewer supports table and raw JSON modes.
 - Admin includes global tools and the System Catalog view for durable DB inventory, status, stats snapshots, and catalog events.

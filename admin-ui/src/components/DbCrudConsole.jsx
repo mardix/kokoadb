@@ -22,6 +22,7 @@ import { DbAdminPanel } from './DbAdminPanel.jsx';
 import { DbOverviewPanel } from './DbOverviewPanel.jsx';
 import { DbStatsPanel } from './DbStatsPanel.jsx';
 import { IdentityPanel } from './IdentityPanel.jsx';
+import { StreamsPanel } from './StreamsPanel.jsx';
 import { RecordIdButton } from './RecordIdButton.jsx';
 
 const SYSTEM_SETTINGS_NAMESPACE = '__system_settings';
@@ -48,6 +49,7 @@ const dbTabs = [
   { id: 'identity', label: 'Identity' },
   { id: 'files', label: 'Files' },
   { id: 'metrics', label: 'Metrics' },
+  { id: 'streams', label: 'Streams' },
   // Retained only so old /fts hashes can be redirected into DocumentDB Search.
   { id: 'fts', label: 'Search' },
   { id: 'sqlite', label: 'SQL' },
@@ -71,6 +73,10 @@ const dbSectionHeaders = {
   metrics: {
     eyebrow: 'Metrics',
     description: 'Ingest metric events and query time-based aggregates for this database.'
+  },
+  streams: {
+    eyebrow: 'Streams',
+    description: 'Browse chats and activity logs, with recent and compacted messages in one timeline.'
   },
   sqlite: {
     eyebrow: 'SQL',
@@ -983,6 +989,7 @@ export function DbCrudConsole() {
         />
       ) : null}
       {route.tab === 'metrics' ? <MetricsEventsPanel key={activeDb} db={activeDb} /> : null}
+      {route.tab === 'streams' ? <StreamsPanel key={`${connectionStorageKey}:${activeDb}`} db={activeDb} gateway={gateway} showToast={showToast} /> : null}
       {route.tab === 'identity' ? <IdentityPanel key={activeDb} db={activeDb} gateway={gateway} runStatusCall={runStatusCall} showToast={showToast} /> : null}
       {route.tab === 'files' ? <FileCatalogPanel key={activeDb} db={activeDb} gateway={gateway} runStatusCall={runStatusCall} showToast={showToast} /> : null}
       {route.tab === 'sqlite' ? <SQLiteDbPanel key={activeDb} db={activeDb} gateway={gateway} runStatusCall={runStatusCall} showToast={showToast} /> : null}

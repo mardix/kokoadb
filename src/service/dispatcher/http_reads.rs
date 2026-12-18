@@ -136,7 +136,10 @@ pub async fn dispatch_http(
     req: GatewayRequest,
 ) -> AppResult<GatewayResponse> {
     let timeout = std::time::Duration::from_millis(state.operation_timeout_ms);
-    if !state.db_manager.http_readers_enabled() || !supports_http_reader(&req) {
+    // Stream reads always need one snapshot across stream metadata, rows, and chunks.
+    if !is_stream_read(&req.operation)
+        && (!state.db_manager.http_readers_enabled() || !supports_http_reader(&req))
+    {
         return tokio::time::timeout(timeout, dispatch(state, db, req))
             .await
             .map_err(|_| {
